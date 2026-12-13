@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 
 from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup,
-                      ReplyKeyboardMarkup, Update)
+                      InputMediaPhoto, ReplyKeyboardMarkup, Update)
 from telegram.constants import ParseMode
 from telegram.error import Forbidden
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes,
@@ -110,6 +110,36 @@ async def send(bot, chat_id, text, markup=None, media=""):
         except Exception as e:
             log.warning("media %s: %s", media, e)
     return await bot.send_message(chat_id, text, parse_mode=HTML, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def send_album(bot, chat_id, rels):
+    """Кілька фото одним альбомом (2-10 штук). file_id запам'ятовуємо, як у send(). True, якщо вдалося."""
+    items, files, keys = [], [], []
+    for rel in rels:
+        path = media_path(rel)
+        if not path:
+            continue
+        key = f"fid:{rel}:{int(os.path.getmtime(path))}"
+        fid = db.kv(key)
+        if not fid:
+            f = open(path, "rb")
+            files.append(f)
+        items.append(InputMediaPhoto(fid or f))
+        keys.append((key, fid))
+    try:
+        if len(items) < 2:
+            return False
+        msgs = await bot.send_media_group(chat_id, items)
+        for (key, fid), m in zip(keys, msgs):
+            if not fid and m.photo:
+                db.kv(key, m.photo[-1].file_id)
+        return True
+    except Exception as e:
+        log.warning("album %s: %s", rels, e)
+        return False
+    finally:
+        for f in files:
+            f.close()
 
 
 # ================== власниці ==================
@@ -238,6 +268,12 @@ async def show_product(chat_id, context, key, edit_msg=None):
     name, text = T.PRODUCTS[key]
     markup = kb([[(T.BTN_WRITE_ME, f"write:{key}")], [(T.BTN_BACK, "products"), (T.BTN_HOME, "home")]])
     media = T.PRODUCT_PHOTOS.get(key)
+    if isinstance(media, (list, tuple)):  # кілька фото: альбом, а під ним опис із кнопками
+        if not await send_album(context.bot, chat_id, media) and media:
+            await send(context.bot, chat_id, text, markup, media[0])
+            return
+        await context.bot.send_message(chat_id, text, parse_mode=HTML, reply_markup=markup, disable_web_page_preview=True)
+        return
     if edit_msg and edit_msg.text and not media_path(media):
         try:
             await edit_msg.edit_text(text, parse_mode=HTML, reply_markup=markup, disable_web_page_preview=True)
