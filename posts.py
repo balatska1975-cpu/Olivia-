@@ -13,7 +13,7 @@ from html.parser import HTMLParser
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, ChatMigrated, Forbidden, NetworkError, RetryAfter, TelegramError
-from telegram.ext import ChatMemberHandler, CommandHandler, MessageHandler, filters
+from telegram.ext import ChatMemberHandler, MessageHandler, filters
 
 import ai
 import config
@@ -28,8 +28,8 @@ _locks = {}        # повідомлення однієї власниці об
 
 # ================== база ==================
 
-def setup():
-    with db.conn() as c:
+def setup(path=None):
+    with db.conn(path) as c:
         c.execute("CREATE TABLE IF NOT EXISTS chats (chat_id INTEGER PRIMARY KEY, title TEXT, type TEXT, need TEXT DEFAULT '', at INTEGER)")
         c.execute("""CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, chat_id INTEGER,
             text TEXT DEFAULT '', photo TEXT DEFAULT '', poll TEXT DEFAULT '', at INTEGER DEFAULT 0, rev INTEGER DEFAULT 0,
@@ -123,6 +123,13 @@ async def tell_owners(bot, text, markup=None):
         except TelegramError as e:
             log.warning("owner %s: %s", a, e)
     return ok
+
+
+async def tell_main(bot, text):
+    try:
+        await say(bot, config.MAIN_ID, text)
+    except TelegramError as e:
+        log.warning("main owner: %s", e)
 
 
 def title_of(cid):
@@ -371,7 +378,8 @@ async def on_my_member(update, context):
     """Telegram повідомляє, що права агента в групі чи каналі змінились."""
     ch = update.my_chat_member
     chat, new, who = ch.chat, ch.new_chat_member, ch.from_user
-    if chat.type == "private":
+    if chat.type == "private":  # людина зупинила агента або повернулась: для /stats і розсилки
+        db.set_blocked(chat.id, 1 if new.status == "kicked" else 0)
         return
     known = chat_row(chat.id)
     if new.status == "administrator":
@@ -952,7 +960,5 @@ async def after_restart(bot):
 def add_handlers(app):
     app.add_handler(ChatMemberHandler(on_my_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, on_migrate))
-    app.add_handler(CommandHandler("grupy", groups_cmd))
-    app.add_handler(CommandHandler("plan", plan_cmd, filters=filters.ChatType.PRIVATE))
     app.job_queue.run_repeating(job, interval=30, first=15)
     app.job_queue.run_repeating(remind_job, interval=600, first=90)

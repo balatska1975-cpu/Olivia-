@@ -8,8 +8,8 @@ import config
 
 
 @contextmanager
-def conn():
-    c = sqlite3.connect(config.DB_PATH)
+def conn(path=None):
+    c = sqlite3.connect(path or config.DB_PATH)
     c.row_factory = sqlite3.Row
     try:
         yield c
@@ -18,8 +18,8 @@ def conn():
         c.close()
 
 
-def init():
-    with conn() as c:
+def init(path=None):
+    with conn(path) as c:
         c.execute("""CREATE TABLE IF NOT EXISTS users (
             user_id INTEGER PRIMARY KEY, name TEXT, username TEXT, src TEXT,
             joined INTEGER, last_seen INTEGER, blocked INTEGER DEFAULT 0)""")
@@ -56,18 +56,29 @@ def active_ids():
         return [r[0] for r in c.execute("SELECT user_id FROM users WHERE COALESCE(blocked,0)=0").fetchall()]
 
 
-def set_blocked(uid):
+def set_blocked(uid, value=1):
     with conn() as c:
-        c.execute("UPDATE users SET blocked=1 WHERE user_id=?", (uid,))
+        c.execute("UPDATE users SET blocked=? WHERE user_id=?", (value, uid))
 
 
 def stats():
-    week = int(time.time()) - 7 * 86400
+    s = full_stats()
+    return s["total"], s["week"], s["src"][:10]
+
+
+def full_stats():
+    """Для /stats. Власниці в підрахунку немає."""
+    now, ids = int(time.time()), config.ADMIN_IDS
+    who = f"user_id NOT IN ({','.join('?' * len(ids))})"
     with conn() as c:
-        total = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        new = c.execute("SELECT COUNT(*) FROM users WHERE joined>=?", (week,)).fetchone()[0]
-        src = [tuple(r) for r in c.execute("SELECT src, COUNT(*) FROM users GROUP BY src ORDER BY 2 DESC LIMIT 10").fetchall()]
-    return total, new, src
+        def count(cond="1=1", *a):
+            return c.execute(f"SELECT COUNT(*) FROM users WHERE {who} AND {cond}", (*ids, *a)).fetchone()[0]
+        return {"total": count(), "day": count("joined>=?", now - 86400), "week": count("joined>=?", now - 7 * 86400),
+                "blocked": count("COALESCE(blocked,0)=1"),
+                "src": [tuple(r) for r in c.execute(
+                    f"SELECT COALESCE(src,''), COUNT(*) FROM users WHERE {who} GROUP BY 1 ORDER BY 2 DESC", ids).fetchall()],
+                "last": [dict(r) for r in c.execute(
+                    f"SELECT name, username, src, joined FROM users WHERE {who} ORDER BY joined DESC, rowid DESC LIMIT 10", ids).fetchall()]}
 
 
 def kv(key, value=None):

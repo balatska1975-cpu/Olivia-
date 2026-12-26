@@ -1,6 +1,7 @@
 """Кістяк AI-агента в Telegram: меню, про мене, продукти, кабінет, питання власниці, розсилки, фото, подарунок,
 підписка на канал (за бажанням), звіт власниці о 9:00, «Агента оновлено».
 Пости в групи й канал за словом власниці: posts.py і ai.py. Питання в групі: group.py. Ранкові привітання: morning.py.
+Команди, меню, /admin і /stats: commands.py (список у T.COMMANDS). Копія бази: backup.py.
 Запуск: python bot.py. Тексти в texts.py, налаштування в config.py, база в db.py.
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
 import asyncio
@@ -11,13 +12,15 @@ import time
 from collections import Counter
 from datetime import datetime, timedelta
 
-from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup,
-                      InputMediaPhoto, ReplyKeyboardMarkup, ReplyParameters, Update)
+from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
+                      ReplyKeyboardMarkup, ReplyParameters, Update)
 from telegram.constants import ParseMode
 from telegram.error import Forbidden
-from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes,
+from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ContextTypes,
                           MessageHandler, filters)
 
+import backup
+import commands
 import config
 import db
 import group
@@ -161,8 +164,7 @@ async def notify_admins(bot, text, **k):
     return ok
 
 
-def src_name(src):
-    return T.SRC_NAMES.get(src or "", src)
+src_name = commands.src_name
 
 
 def topic_name(topic):
@@ -297,6 +299,28 @@ async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Ваш Telegram ID: <code>{update.effective_user.id}</code>", parse_mode=HTML)
+
+
+async def contact_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid, chat_id = update.effective_user.id, update.effective_chat.id
+    if await gate_ok(context.bot, chat_id, uid):
+        await ask_start(chat_id, context, uid)
+
+
+async def post_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await posts.new_by_button(context.bot, update.effective_user.id)
+
+
+async def morning_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await morning.preview(context.bot, update.effective_user.id, datetime.now(config.TZ))
+
+
+async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await broadcast_ask(context, update.effective_chat.id, update.effective_user.id)
+
+
+async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await context.bot.send_message(update.effective_chat.id, report_text(), parse_mode=HTML)
 
 
 # ================== розділи ==================
@@ -447,14 +471,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(chat_id, launch.members_text(), parse_mode=HTML)
     elif config.is_admin(uid) and launch and data == "wfptest":
         await launch.wfptest(context.bot, chat_id, uid)
-    elif config.is_admin(uid) and data == "bc":
-        state(uid, "bc_wait")
-        await context.bot.send_message(chat_id, T.BC_ASK, reply_markup=kb([[(T.BTN_CANCEL, "bc_no")]]))
+    elif config.is_main(uid) and data.startswith("rs:"):
+        await backup.on_callback(context, q, uid, data)
+    elif config.is_admin(uid) and data in ("bc", "bc_edit"):
+        await broadcast_ask(context, chat_id, uid)
     elif config.is_admin(uid) and data == "bc_go":
         await broadcast(context, chat_id, uid)
-    elif config.is_admin(uid) and data == "bc_edit":
-        state(uid, "bc_wait")
-        await context.bot.send_message(chat_id, T.BC_ASK, reply_markup=kb([[(T.BTN_CANCEL, "bc_no")]]))
     elif config.is_admin(uid) and data == "bc_no":
         state(uid, "")
         db.kv(f"bc_src:{uid}", "")
@@ -606,6 +628,11 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ================== розсилка ==================
 
+async def broadcast_ask(context, chat_id, uid):
+    state(uid, "bc_wait")
+    await context.bot.send_message(chat_id, T.BC_ASK, reply_markup=kb([[(T.BTN_CANCEL, "bc_no")]]))
+
+
 async def broadcast(context, chat_id, uid):
     src = db.kv(f"bc_src:{uid}") or ""
     if state(uid) != "bc_ready" or ":" not in src:
@@ -696,18 +723,21 @@ async def post_init(app: Application):
     await posts.after_restart(app.bot)
     if launch:
         launch.setup()
-    await app.bot.set_my_commands([BotCommand("start", "Почати"), BotCommand("menu", "Меню")])
-    for a in config.ADMIN_IDS:
-        try:
-            await app.bot.set_my_commands([BotCommand("start", "Почати"), BotCommand("menu", "Меню"),
-                                           BotCommand("grupy", "Підключені групи й канал"),
-                                           BotCommand("plan", "Заплановані пости"), BotCommand("myid", "Мій Telegram ID")], scope=BotCommandScopeChat(a))
-        except Exception as e:
-            log.warning("admin commands %s: %s", a, e)
+    await commands.setup_menu(app.bot)
     # «Агента оновлено»: один раз на кожну нову версію з texts.VERSION
     if db.kv("version") != T.VERSION:
         db.kv("version", T.VERSION)
-        await notify_admins(app.bot, T.ADMIN_UPDATED.format(version=T.VERSION, notes="\n".join(f"• {n}" for n in T.NOTES)))
+        await notify_admins(app.bot, T.ADMIN_UPDATED.format(version=T.VERSION, notes="\n".join(f"• {n}" for n in T.NOTES)) + "\n\n" + backup.disk_line())
+    elif backup.disk_ok() is False:
+        await posts.tell_main(app.bot, T.DISK_BAD)
+    await commands.refresh_lists(app.bot)
+
+
+# Кожна команда з T.COMMANDS має тут свою функцію. Меню й /admin оновляться самі.
+HANDLERS = {"start": start, "menu": menu_cmd, "zvyazok": contact_cmd,
+            "admin": commands.admin_cmd, "stats": commands.stats_cmd, "post": post_cmd, "plan": posts.plan_cmd,
+            "pryvitannia": morning_cmd, "rozsylka": broadcast_cmd, "grupy": posts.groups_cmd, "zvit": report_cmd,
+            "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
 
 
 def main():
@@ -717,16 +747,15 @@ def main():
     private = filters.ChatType.PRIVATE  # у групах агент мовчить, там тільки пости власниці
     # Переслане повідомлення, що починається з «/», це не команда, а звичайний пост
     app.add_handler(MessageHandler(private & filters.FORWARDED & filters.COMMAND, on_message))
-    app.add_handler(CommandHandler("start", start, filters=private))
-    app.add_handler(CommandHandler("menu", menu_cmd, filters=private))
-    app.add_handler(CommandHandler("myid", myid, filters=private))
+    commands.add_handlers(app, HANDLERS, unknown_command)
+    backup.add_handlers(app)
     posts.add_handlers(app)
     group.add_handlers(app)
     morning.add_handlers(app)
     app.add_handler(CallbackQueryHandler(on_callback))
     if launch:
         launch.add_handlers(app)  # /grupa і задачі продажів за розкладом
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_message))
+    app.add_handler(MessageHandler(private & ~filters.COMMAND & ~filters.StatusUpdate.ALL, on_message))
     app.add_handler(MessageHandler(private & filters.COMMAND, unknown_command))
     app.job_queue.run_repeating(report_job, interval=600, first=60)  # звіт о 9:00, один раз на день
     app.add_error_handler(on_error)
