@@ -1,4 +1,4 @@
-"""Резервна копія бази: щодня о T.COPY_HOUR файлом головній власниці, /kopiia зараз, /vidnovyty відновлення з файлу.
+"""Резервна копія бази: щодня о T.COPY_HOUR файлом головній власниці (з кнопкою відновлення), /kopiia зараз, /vidnovyty відновлення з файлу.
 Копії йдуть ТІЛЬКИ в чат головної власниці (перший номер в ADMIN_ID). У папку на GitHub їх класти не можна: там дані людей."""
 import json
 import logging
@@ -24,7 +24,7 @@ NEED = {"users": {"user_id", "name", "username", "src", "joined", "last_seen", "
 # Що після відновлення беремо з ПОТОЧНОЇ бази: щоб нічого не вийшло вдруге і розмови не обірвались
 KEEP = ("report_day", "report_try:", "copy_", "m_sent", "m_shown", "m_plan", "m_next", "m_skip", "remind_day", "gate_warn",
         "version", "admin_list:", "q:")
-FRESH = ("st:", "pv:", "bc_src:", "ans_album:", "album:", "pub_", "restore:", "thanks:", "gthanks:")  # старе з копії відкидаємо
+FRESH = ("st:", "pv:", "bc_src:", "ans_album:", "album:", "pub_", "net_", "restore:", "thanks:", "gthanks:")  # старе з копії відкидаємо
 
 
 # ================== диск ==================
@@ -81,8 +81,11 @@ async def send_copy(bot, caption=None, silent=False):
         n, big = look(path), os.path.getsize(path) > MAX_FILE
         text = (caption or T.COPY_CAPTION).format(date=f"{now:%d.%m.%Y}", n=n) + (T.COPY_BIG if big else "")
         with open(path, "rb") as f:
-            await bot.send_document(config.MAIN_ID, f, filename=f"kopiia_{now:%Y-%m-%d_%H-%M}.db", caption=text,
-                                    disable_notification=silent)
+            name = f"kopiia_{now:%Y-%m-%d_%H-%M}.db"
+            m = await bot.send_document(config.MAIN_ID, f, filename=name, caption=text, disable_notification=silent,
+                                        reply_markup=None if big else posts.kb([[(T.BTN_RESTORE, "rs:ask:0")]]))
+        if m.document:  # у старому повідомленні Telegram може вже не віддати файл, тому пам'ятаємо його самі
+            db.kv(f"copy_file:{m.message_id}", json.dumps([m.document.file_id, name]))
 
 
 async def copy_cmd(update, context):
@@ -126,10 +129,14 @@ async def restore_cmd(update, context):
         return await posts.say(bot, uid, T.RESTORE_HOW)
     if (doc.file_size or 0) > MAX_FILE:
         return await posts.say(bot, uid, T.RESTORE_BIG)
+    await ask(bot, uid, doc.file_id, doc.file_name)
+
+
+async def ask(bot, uid, file_id, name):
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "new.db")
         try:
-            await _download(bot, doc.file_id, path)
+            await _download(bot, file_id, path)
             n = look(path)
         except ValueError as e:
             log.warning("restore file: %s", e)
@@ -138,15 +145,19 @@ async def restore_cmd(update, context):
             return await posts.say(bot, uid, T.RESTORE_FAIL.format(err=posts.esc(e)))
     with db.conn() as c:
         now_n = people(c)
-    key = str(msg.message_id)
-    db.kv(f"restore:{uid}", json.dumps([key, doc.file_id, int(time.time())]))
-    await posts.say(bot, uid, T.RESTORE_ASK.format(file=posts.esc(doc.file_name), n=n, now=now_n),
+    key = str(time.time_ns())
+    db.kv(f"restore:{uid}", json.dumps([key, file_id, int(time.time())]))
+    await posts.say(bot, uid, T.RESTORE_ASK.format(file=posts.esc(name), n=n, now=now_n),
                     posts.kb([[(T.BTN_YES, f"rs:yes:{key}"), (T.BTN_NO, f"rs:no:{key}")]]))
 
 
 async def on_callback(context, q, uid, data):
     bot = context.bot
     _, act, key = data.split(":")
+    if act == "ask":  # кнопка під копією: сама нічого не міняє, лише питає
+        doc = getattr(q.message, "document", None)
+        file = [doc.file_id, doc.file_name] if doc else json.loads(db.kv(f"copy_file:{q.message.message_id}") or "null")
+        return await (ask(bot, uid, *file) if file else posts.say(bot, uid, T.RESTORE_HOW))
     saved = json.loads(db.kv(f"restore:{uid}") or "null")
     await posts._no_buttons(bot, uid, q.message.message_id)
     if not saved or saved[0] != key or time.time() - saved[2] > 3600:
