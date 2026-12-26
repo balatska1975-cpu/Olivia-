@@ -25,6 +25,10 @@ def init(path=None):
             joined INTEGER, last_seen INTEGER, blocked INTEGER DEFAULT 0)""")
         c.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS events (user_id INTEGER, ev TEXT, extra TEXT, at INTEGER)")
+        # Розмови з агентом: role = user / agent / owner (люди), task / result (завдання власниці); ai = чи відповідав Claude
+        c.execute("""CREATE TABLE IF NOT EXISTS dialog (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT,
+            text TEXT, ai INTEGER DEFAULT 0, passed INTEGER DEFAULT 0, at INTEGER)""")
+        c.execute("CREATE INDEX IF NOT EXISTS dialog_user ON dialog (user_id, at)")
         # Раніше «напряму» записувалось як direct і змішувалось з міткою ?start=direct. Один раз переносимо старі записи.
         if not c.execute("SELECT 1 FROM kv WHERE key='src_split'").fetchone():
             c.execute("UPDATE users SET src='' WHERE src='direct'")
@@ -94,3 +98,41 @@ def kv(key, value=None):
 def log_ev(uid, ev, extra=""):
     with conn() as c:
         c.execute("INSERT INTO events (user_id, ev, extra, at) VALUES (?,?,?,?)", (uid, ev, extra, int(time.time())))
+
+
+# ================== розмови з агентом ==================
+
+KEEP_TALK = 30 * 86400  # розмови старші за 30 днів видаляються самі
+
+
+def say_add(uid, role, text, ai=0, passed=0):
+    now = int(time.time())
+    with conn() as c:
+        c.execute("DELETE FROM dialog WHERE at<?", (now - KEEP_TALK,))
+        return c.execute("INSERT INTO dialog (user_id, role, text, ai, passed, at) VALUES (?,?,?,?,?,?)",
+                         (uid, role, text, ai, passed, now)).lastrowid
+
+
+def say_get(rid):
+    with conn() as c:
+        r = c.execute("SELECT * FROM dialog WHERE id=?", (rid,)).fetchone()
+    return dict(r) if r else None
+
+
+def say_passed(rid):
+    """Позначає, що повідомлення передано власниці. True лише першого разу: подвійне натискання не передасть двічі."""
+    with conn() as c:
+        return c.execute("UPDATE dialog SET passed=1 WHERE id=? AND passed=0", (rid,)).rowcount == 1
+
+
+def talk(uid, roles, n=8, hours=24, before=None):
+    """Останні n повідомлень розмови, від старіших до новіших: [(role, text), ...]"""
+    with conn() as c:
+        rows = c.execute(f"""SELECT role, text FROM dialog WHERE user_id=? AND at>=? AND id<? AND role IN ({','.join('?' * len(roles))})
+                             ORDER BY id DESC LIMIT ?""", (uid, int(time.time()) - hours * 3600, before or 2 ** 62, *roles, n)).fetchall()
+    return [(r[0], r[1]) for r in reversed(rows)]
+
+
+def ai_count(uid, since):
+    with conn() as c:
+        return c.execute("SELECT COUNT(*) FROM dialog WHERE user_id=? AND ai=1 AND at>=?", (uid, since)).fetchone()[0]

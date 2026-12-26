@@ -23,7 +23,7 @@ NEED = {"users": {"user_id", "name", "username", "src", "joined", "last_seen", "
         "kv": {"key", "value"}, "events": {"user_id", "ev", "extra", "at"}}
 # Що після відновлення беремо з ПОТОЧНОЇ бази: щоб нічого не вийшло вдруге і розмови не обірвались
 KEEP = ("report_day", "report_try:", "copy_", "m_sent", "m_shown", "m_plan", "m_next", "m_skip", "remind_day", "gate_warn",
-        "version", "admin_list:", "q:")
+        "version", "admin_list:", "q:", "ai_warn:")
 FRESH = ("st:", "pv:", "bc_src:", "ans_album:", "album:", "pub_", "net_", "restore:", "thanks:", "gthanks:")  # старе з копії відкидаємо
 
 
@@ -198,6 +198,10 @@ def merge(path):
         for r in live.execute("SELECT key, value FROM kv").fetchall():
             if r["key"].startswith(KEEP + FRESH):
                 c.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?,?)", (r["key"], r["value"]))
+        # Розмови з агентом беремо поточні: ліміт на добу й контекст не збиваються
+        c.execute("DELETE FROM dialog")
+        for r in live.execute("SELECT id, user_id, role, text, ai, passed, at FROM dialog").fetchall():
+            c.execute("INSERT INTO dialog (id, user_id, role, text, ai, passed, at) VALUES (?,?,?,?,?,?,?)", tuple(r))
         # Пост, який після копії вже вийшов або скасований, лишається таким: удруге не публікуємо
         known = {(r["id"], r["created"]): dict(r) for r in live.execute("SELECT * FROM posts").fetchall()}
         for r in c.execute("SELECT id, created, status, at FROM posts").fetchall():

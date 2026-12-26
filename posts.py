@@ -23,6 +23,7 @@ import texts as T
 log = logging.getLogger("agent.posts")
 HTML = ParseMode.HTML
 LATE = 3600        # заплановане із запізненням понад годину саме не виходить
+on_task = None     # функція з bot.py для завдань голосом
 _locks = {}        # повідомлення однієї власниці обробляємо по черзі
 
 
@@ -597,6 +598,24 @@ async def new_by_button(bot, uid):
     await preview(bot, uid, new_post(uid, chat_id=main[0]["chat_id"] if len(main) == 1 else None))
 
 
+async def new_with_text(bot, uid, text):
+    """Готовий текст від Claude → прев'ю поста. Фото, надіслане за останню годину, додаємо одразу."""
+    rows = chats()
+    if not rows:
+        return await say(bot, uid, T.P_NO_CHATS)
+    async with _locks.setdefault(uid, asyncio.Lock()):
+        main = [r for r in rows if r["type"] == "channel"] or rows
+        old = draft_of(uid)
+        photo = (old or {}).get("photo") or ""
+        if old:
+            move(old["id"], "draft", "replaced")
+        saved = json.loads(db.kv(f"pub_photo:{uid}") or "[]")
+        if saved and saved[1] > time.time() - 3600:
+            photo = saved[0]
+        db.kv(f"pub_photo:{uid}", "")
+        await preview(bot, uid, new_post(uid, chat_id=main[0]["chat_id"] if len(main) == 1 else None, text=text, photo=photo))
+
+
 async def _handle(bot, msg, uid, pv):
     draft = draft_of(uid)
     raw = msg.text_html if msg.text else (msg.caption_html if msg.caption else "")
@@ -628,6 +647,9 @@ async def _handle(bot, msg, uid, pv):
             return await _plus(bot, uid, pv)
         raw = esc(heard)
         if not draft and not PUB.match(heard) and not POLL.match(heard):
+            if on_task:  # наговорене завдання («напиши пост про…») виконує Claude, див. do_task у bot.py
+                await say(bot, uid, T.P_HEARD.format(text=esc(heard[:3000])))
+                return await on_task(bot, uid, heard)
             return await say(bot, uid, T.P_HEARD_HINT.format(text=esc(heard[:3000])))
         await say(bot, uid, T.P_HEARD.format(text=esc(heard[:3000])))
     elif not raw and not photo:
