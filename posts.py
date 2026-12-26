@@ -33,7 +33,9 @@ def setup():
         c.execute("CREATE TABLE IF NOT EXISTS chats (chat_id INTEGER PRIMARY KEY, title TEXT, type TEXT, need TEXT DEFAULT '', at INTEGER)")
         c.execute("""CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, chat_id INTEGER,
             text TEXT DEFAULT '', photo TEXT DEFAULT '', poll TEXT DEFAULT '', at INTEGER DEFAULT 0, rev INTEGER DEFAULT 0,
-            status TEXT DEFAULT 'draft', created INTEGER)""")
+            status TEXT DEFAULT 'draft', created INTEGER, sent_at INTEGER)""")
+        if "sent_at" not in [r[1] for r in c.execute("PRAGMA table_info(posts)").fetchall()]:
+            c.execute("ALTER TABLE posts ADD COLUMN sent_at INTEGER")
 
 
 def chats():
@@ -112,11 +114,15 @@ async def say(bot, uid, text, markup=None):
 
 
 async def tell_owners(bot, text, markup=None):
+    """Повертає, скільком власницям дійшло."""
+    ok = 0
     for a in config.ADMIN_IDS:
         try:
             await say(bot, a, text, markup)
+            ok += 1
         except TelegramError as e:
             log.warning("owner %s: %s", a, e)
+    return ok
 
 
 def title_of(cid):
@@ -224,6 +230,7 @@ def odd_numbers(source, result, allow_missing=False):
 
 # ================== команди без ШІ (запасний шлях) ==================
 
+PLUS = re.compile(r"\s*(?:\+|➕|плюс|плюсик)\s*[.!]?\s*", re.I)
 PUB = re.compile(r"\s*(?:будь ласка[, ]+)?(?:опублікуй\w*|опублікувати|опубликуй\w*|запости\w*|запостити)\b", re.I)
 POLL = re.compile(r"\s*(?:і |та )?(?:зроби|додай|створи|зробіть|додайте)\s+(?:до \w+ )?(?:опитування|опрос)\b\s*:?", re.I)
 DAYS = {"сьогодні": 0, "сегодня": 0, "завтра": 1, "післязавтра": 2, "послезавтра": 2}
@@ -352,7 +359,8 @@ async def connect(bot, chat, need):
     save_chat(chat, need)
     t = esc(chat.title)
     if not old:
-        await tell_owners(bot, T.PG_CONNECTED.format(title=t) + ("\n\n" + T.PG_NEED.format(title=t, need=need) if need else ""))
+        await tell_owners(bot, T.PG_CONNECTED.format(title=t) + (T.PG_GROUP_ON if chat.type != "channel" else "")
+                          + ("\n\n" + T.PG_NEED.format(title=t, need=need) if need else ""))
     elif need and need != old["need"]:
         await tell_owners(bot, T.PG_NEED.format(title=t, need=need))
     elif old["need"] and not need:
@@ -501,9 +509,11 @@ async def preview(bot, uid, pid, note=""):
             extra += T.P_POLL_BAD
     if p["at"] and p["at"] <= time.time() - 60:
         extra += T.P_PAST
-    await say(bot, uid, T.P_PREVIEW.format(title=title_of(p["chat_id"]), when=when_text(p["at"]), extra=extra + note),
+    plus = "" if not ready(p) else T.P_PLUS_PLAN if p["at"] else T.P_PLUS
+    m = await say(bot, uid, T.P_PREVIEW.format(title=title_of(p["chat_id"]), when=when_text(p["at"]), extra=extra + note, plus=plus),
               kb([[(T.BTN_POST_OK, f"pb:ok:{pid}:{p['rev']}")],
                   [(T.BTN_POST_EDIT, f"pb:edit:{pid}:{p['rev']}")], stop]))
+    db.kv(f"pv:{uid}", json.dumps([pid, p["rev"], int(time.time()), m.message_id]))  # саме це прев'ю підтвердить «+»
 
 
 # ================== слова власниці ==================
@@ -529,16 +539,57 @@ async def on_message(context, msg, uid):
     mine = bool(PUB.match(words) or POLL.match(words))
     if not mine and (asking or not (draft or voice or msg.photo)):
         return False
-    context.application.create_task(_work(context.bot, msg, uid))
+    context.application.create_task(_work(context.bot, msg, uid, seen(uid)))
     return True
 
 
-async def _work(bot, msg, uid):
+async def _work(bot, msg, uid, pv):
     async with _locks.setdefault(uid, asyncio.Lock()):
-        await _handle(bot, msg, uid)
+        await _handle(bot, msg, uid, pv)
 
 
-async def _handle(bot, msg, uid):
+def seen(uid):
+    """Прев'ю, яке власниця бачила останнім: [пост, правка, коли, повідомлення з кнопками]"""
+    return json.loads(db.kv(f"pv:{uid}") or "null")
+
+
+def plus(context, uid):
+    """«+» публікує останнє прев'ю. Якщо в цю мить ще готується зміна, спершу дочекаємось її."""
+    pv = seen(uid)
+
+    async def work():
+        async with _locks.setdefault(uid, asyncio.Lock()):
+            await _plus(context.bot, uid, pv)
+    context.application.create_task(work())
+
+
+async def _plus(bot, uid, pv):
+    now = draft_of(uid)
+    p = post(pv[0]) if pv else None
+    if now and (not p or now["id"] != p["id"]):  # почато новий пост, прев'ю ще не було
+        return await preview(bot, uid, now["id"])
+    if not p or p["status"] != "draft" or p["owner"] != uid:
+        return await say(bot, uid, T.P_PLUS_NOTHING)
+    if not now or p["rev"] != pv[1] or time.time() - pv[2] > 3600:
+        await say(bot, uid, T.P_PLUS_AGAIN)
+        return await preview(bot, uid, p["id"])
+    await approve(bot, uid, p, pv[3])
+
+
+async def new_by_button(bot, uid):
+    """«➕ Новий пост»: якщо підключено один канал, пост піде туди, інакше агент спитає."""
+    rows = chats()
+    if not rows:
+        return await say(bot, uid, T.P_NO_CHATS)
+    main = [r for r in rows if r["type"] == "channel"] or rows
+    old = draft_of(uid)
+    if old:
+        move(old["id"], "draft", "replaced")
+    db.kv(f"pub_photo:{uid}", "")
+    await preview(bot, uid, new_post(uid, chat_id=main[0]["chat_id"] if len(main) == 1 else None))
+
+
+async def _handle(bot, msg, uid, pv):
     draft = draft_of(uid)
     raw = msg.text_html if msg.text else (msg.caption_html if msg.caption else "")
     photo = msg.photo[-1].file_id if msg.photo else ""
@@ -565,6 +616,8 @@ async def _handle(bot, msg, uid):
             return await say(bot, uid, T.P_VOICE_FAIL.format(why=esc(e)))
         if not heard:
             return await say(bot, uid, T.P_VOICE_FAIL.format(why=""))
+        if PLUS.fullmatch(heard):
+            return await _plus(bot, uid, pv)
         raw = esc(heard)
         if not draft and not PUB.match(heard) and not POLL.match(heard):
             return await say(bot, uid, T.P_HEARD_HINT.format(text=esc(heard[:3000])))
@@ -600,6 +653,11 @@ async def _handle(bot, msg, uid):
         note = T.P_NO_AI.format(why=e)
     if not draft and d["action"] == "edit":
         d["action"] = "new"
+    empty = draft and not (draft["text"] or draft["photo"] or draft["poll"])
+    if empty and d["action"] == "none":  # чекали текст поста, отже це він і є
+        d = {"action": "edit", "text": raw}
+    elif empty and d["action"] == "new" and not d.get("group"):
+        d["action"] = "edit"
     if d["action"] == "none":
         return await say(bot, uid, T.P_NOT_CLEAR if draft else T.P_HEARD_HINT.format(text=esc(plain(raw)[:3000])))
 
@@ -664,6 +722,8 @@ async def on_callback(context, q, uid, data):
         return await show_groups(bot, uid)
     if act == "plan":
         return await show_plan(bot, uid)
+    if act == "new":
+        return await new_by_button(bot, uid)
     if act == "conn":
         if not await connect_by_id(bot, uid, int(parts[2])):
             await say(bot, uid, T.RIGHT_ADMIN[0].upper() + T.RIGHT_ADMIN[1:])
@@ -688,7 +748,7 @@ async def on_callback(context, q, uid, data):
         move(pid, "draft", "cancelled")
         if state(uid) == f"pub:{pid}":
             state(uid, "")
-        await _no_buttons(q)
+        await _no_buttons(bot, uid, q.message.message_id)
         return await say(bot, uid, T.P_CANCELLED)
     if rev != p["rev"]:
         return await say(bot, uid, T.P_OLD)
@@ -696,26 +756,32 @@ async def on_callback(context, q, uid, data):
         state(uid, f"pub:{pid}")
         return await say(bot, uid, T.P_EDIT_ASK)
     if act == "ok":
-        if not ready(p):
-            return await say(bot, uid, T.P_CANT)
-        later = p["at"] > time.time()
-        if later:
-            need = await _need(bot, p["chat_id"])
-            if need:
-                return await say(bot, uid, T.PG_NEED.format(title=title_of(p["chat_id"]), need=need) + "\n\n" + T.P_FAIL)
-        if not move(pid, "draft", "scheduled" if later else "sending", rev):
-            return await say(bot, uid, T.P_DONE_ALREADY)
-        if state(uid) == f"pub:{pid}":
-            state(uid, "")
-        await _no_buttons(q)
-        if later:
-            return await say(bot, uid, T.P_SCHEDULED.format(when=when_text(p["at"]), title=title_of(p["chat_id"])))
-        await publish(bot, p)
+        await approve(bot, uid, p, q.message.message_id)
 
 
-async def _no_buttons(q):
+async def approve(bot, uid, p, mid):
+    """Власниця підтвердила саме це прев'ю кнопкою або плюсиком."""
+    pid = p["id"]
+    if not ready(p):
+        return await say(bot, uid, T.P_CANT)
+    later = p["at"] > time.time()
+    if later:
+        need = await _need(bot, p["chat_id"])
+        if need:
+            return await say(bot, uid, T.PG_NEED.format(title=title_of(p["chat_id"]), need=need) + "\n\n" + T.P_FAIL)
+    if not move(pid, "draft", "scheduled" if later else "sending", p["rev"]):
+        return await say(bot, uid, T.P_DONE_ALREADY)
+    if state(uid) == f"pub:{pid}":
+        state(uid, "")
+    await _no_buttons(bot, uid, mid)
+    if later:
+        return await say(bot, uid, T.P_SCHEDULED.format(when=when_text(p["at"]), title=title_of(p["chat_id"])))
+    await publish(bot, p)
+
+
+async def _no_buttons(bot, uid, mid):
     try:
-        await q.edit_message_reply_markup(None)
+        await bot.edit_message_reply_markup(chat_id=uid, message_id=mid)
     except TelegramError:
         pass
 
@@ -811,6 +877,8 @@ async def publish(bot, p):
                 return await say(bot, uid, T.P_UNSURE.format(title=title))
             trouble = "\n\n" + T.P_POLL_FAIL.format(err=esc(e))
     move(pid, "sending", "sent")
+    with db.conn() as c:
+        c.execute("UPDATE posts SET sent_at=? WHERE id=?", (int(time.time()), pid))
     await say(bot, uid, T.P_SENT.format(title=title, link=link(first)) + trouble)
 
 
@@ -851,6 +919,24 @@ async def job(context):
             log.exception("scheduled %s: %s", p["id"], e)
 
 
+async def remind_job(context):
+    """Щонеділі ввечері: підготувати пости на тиждень. Один раз; якщо не дійшло, ще раз за 10 хвилин до 23:00."""
+    now = datetime.now(config.TZ)
+    if now.weekday() != 6 or not T.REMIND_HOUR <= now.hour < 23 or not config.ADMIN_IDS:
+        return
+    day = f"{now:%Y-%m-%d}"
+    if db.kv("remind_day") == day:
+        return
+    monday = (now - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
+    a, b, c_ = [int((monday + timedelta(days=n)).timestamp()) for n in (0, 7, 14)]
+    with db.conn() as c:
+        done = c.execute("SELECT COUNT(*) FROM posts WHERE status='sent' AND COALESCE(sent_at, created)>=?", (a,)).fetchone()[0]
+        plan = c.execute("SELECT COUNT(*) FROM posts WHERE status='scheduled' AND at>=? AND at<?", (b, c_)).fetchone()[0]
+    db.kv("remind_day", day)  # ДО відправки: після перезапуску другого нагадування не буде
+    if not await tell_owners(context.bot, T.REMIND.format(done=done, plan=plan), kb([[(T.BTN_NEW_POST, "pb:new")]])):
+        db.kv("remind_day", "")
+
+
 async def after_restart(bot):
     """Якщо перезапуск стався посеред публікації, не ризикуємо надіслати вдруге."""
     with db.conn() as c:
@@ -869,3 +955,4 @@ def add_handlers(app):
     app.add_handler(CommandHandler("grupy", groups_cmd))
     app.add_handler(CommandHandler("plan", plan_cmd, filters=filters.ChatType.PRIVATE))
     app.job_queue.run_repeating(job, interval=30, first=15)
+    app.job_queue.run_repeating(remind_job, interval=600, first=90)

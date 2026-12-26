@@ -1,6 +1,6 @@
 """Кістяк AI-агента в Telegram: меню, про мене, продукти, кабінет, питання власниці, розсилки, фото, подарунок,
 підписка на канал (за бажанням), звіт власниці о 9:00, «Агента оновлено».
-Пости в групи й канал за словом власниці: posts.py і ai.py.
+Пости в групи й канал за словом власниці: posts.py і ai.py. Питання в групі: group.py.
 Запуск: python bot.py. Тексти в texts.py, налаштування в config.py, база в db.py.
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
 import asyncio
@@ -12,7 +12,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 
 from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup,
-                      InputMediaPhoto, ReplyKeyboardMarkup, Update)
+                      InputMediaPhoto, ReplyKeyboardMarkup, ReplyParameters, Update)
 from telegram.constants import ParseMode
 from telegram.error import Forbidden
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes,
@@ -20,6 +20,7 @@ from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler,
 
 import config
 import db
+import group
 import posts
 import texts as T
 
@@ -187,7 +188,7 @@ async def to_owner(context, msg, u, head, topic="", thank=False):
     for a in config.ADMIN_IDS:
         try:
             if not more:
-                m = await bot.send_message(a, head, parse_mode=HTML)
+                m = await bot.send_message(a, head, parse_mode=HTML, reply_markup=kb([[(T.BTN_ANSWER, "ans")]]))
                 db.kv(f"q:{m.message_id}", u.id)
                 ok = ok or bool(text)
             if not text:
@@ -369,7 +370,7 @@ async def show_admin(chat_id, context, edit_msg=None):
     sources = "\n".join(f"• {esc(src_name(s))}: {n}" for s, n in src) or "• поки нікого"
     text = T.ADMIN_MENU.format(total=total, week=week, sources=sources)
     rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")],
-            [(T.BTN_GROUPS, "pb:groups"), (T.BTN_PLAN, "pb:plan")], [(T.BTN_STATS, "adm")]]
+            [(T.BTN_NEW_POST, "pb:new")], [(T.BTN_GROUPS, "pb:groups"), (T.BTN_PLAN, "pb:plan")], [(T.BTN_STATS, "adm")]]
     if launch:
         rows = launch.admin_rows() + rows
     markup = kb(rows)
@@ -426,6 +427,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "ask_cancel":
         state(uid, "")
         await context.bot.send_message(chat_id, T.ASK_CANCELLED, reply_markup=kb_bottom(uid))
+    elif config.is_admin(uid) and data == "ans":
+        await answer_start(context.bot, uid, q.message.message_id)
+    elif config.is_admin(uid) and data == "ans_no":
+        state(uid, "")
+        await context.bot.send_message(chat_id, T.ANSWER_NO, reply_markup=kb_bottom(uid))
     elif config.is_admin(uid) and data.startswith("pb:"):
         await posts.on_callback(context, q, uid, data)
     elif config.is_admin(uid) and data == "adm":
@@ -450,6 +456,45 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(chat_id, T.BC_CANCELLED, reply_markup=kb_bottom(uid))
     else:  # невідома або стара кнопка: не мовчимо
         await context.bot.send_message(chat_id, T.MENU_HINT, reply_markup=kb_bottom(uid))
+
+
+# ================== відповідь власниці ==================
+
+def answer_target(target):
+    """(чат, повідомлення в групі або None, ім'я). У базі: ID людини або «g|група|повідомлення|ім'я»."""
+    if str(target).startswith("g|"):
+        _, chat, mid, name = target.split("|", 3)
+        return int(chat), int(mid), name
+    return int(target), None, (db.user(int(target)) or {}).get("name") or "покупчиня"
+
+
+async def answer_start(bot, uid, mid):
+    target = db.kv(f"q:{mid}")
+    if not target:
+        await bot.send_message(uid, T.ANSWER_LOST)
+        return
+    _, in_group, name = answer_target(target)
+    state(uid, f"ans:{mid}")
+    await bot.send_message(uid, T.ANSWER_TO.format(name=esc(name), where=T.ANSWER_GROUP if in_group else T.ANSWER_PRIVATE),
+                           parse_mode=HTML, reply_markup=kb([[(T.BTN_CANCEL, "ans_no")]]))
+
+
+async def answer(bot, msg, target, more=False):
+    """Надсилає відповідь людині в особисті або в групу під її питанням. Голосове й фото йдуть як є."""
+    chat, mid, _ = answer_target(target)
+    k = {"reply_parameters": ReplyParameters(mid, allow_sending_without_reply=True)} if mid else {}
+    try:
+        if msg.text:
+            await bot.send_message(chat, T.ANSWER_FROM_OWNER.format(owner=T.OWNER_ROD, text=esc(msg.text)), parse_mode=HTML, **k)
+        else:
+            if not mid and not more:
+                await bot.send_message(chat, T.ANSWER_HEAD.format(owner=T.OWNER_ROD), parse_mode=HTML)
+            await bot.copy_message(chat, msg.chat_id, msg.message_id, **k)
+        if not more:
+            await msg.reply_text(T.ADMIN_ANSWER_OK)
+    except Exception as e:
+        log.warning("answer: %s", e)
+        await msg.reply_text(T.ADMIN_ANSWER_FAIL)
 
 
 # ================== повідомлення людей ==================
@@ -485,21 +530,33 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_admin(chat_id, context)
         return
 
-    # 2) Власниця відповідає на питання: «Відповісти» на повідомлення з питанням
+    # 2) Власниця відповідає на питання звичайним «Відповісти» в Telegram (або кнопкою ➕, нижче)
     if config.is_admin(uid) and msg.reply_to_message:
         target = db.kv(f"q:{msg.reply_to_message.message_id}")
         if target:
-            try:
-                await context.bot.send_message(int(target), T.ANSWER_FROM_OWNER.format(owner=T.OWNER_ROD, text=esc(text or msg.caption)),
-                                               parse_mode=HTML)
-                if not text:  # голосове, фото, відео: пересилаємо як є
-                    await context.bot.copy_message(int(target), chat_id, msg.message_id)
-                await msg.reply_text(T.ADMIN_ANSWER_OK)
-            except Exception:
-                await msg.reply_text(T.ADMIN_ANSWER_FAIL)
+            await answer(context.bot, msg, target)
             return
 
     st = state(uid)
+
+    # Власниця поставила «+» або натиснула ➕ під питанням і пише відповідь
+    if config.is_admin(uid):
+        if posts.PLUS.fullmatch(text):
+            hint = {"bc_wait": T.PLUS_BC_WAIT, "bc_ready": T.PLUS_BC}.get(st) or (T.PLUS_ANSWER if st.startswith("ans:") else "")
+            if hint:
+                await msg.reply_text(hint)
+            else:
+                posts.plus(context, uid)
+            return
+        album, target = (db.kv(f"ans_album:{uid}") or "|").split("|", 1)
+        if not (msg.media_group_id and msg.media_group_id == album):  # решта фото альбому йде тій самій людині
+            target = db.kv(f"q:{st[4:]}") if st.startswith("ans:") and not posts.PUB.match(text or msg.caption or "") else ""
+        if target:
+            state(uid, "")
+            if msg.media_group_id:
+                db.kv(f"ans_album:{uid}", f"{msg.media_group_id}|{target}")
+            await answer(context.bot, msg, target, more=msg.media_group_id == album)
+            return
 
     # 3) Власниця готує розсилку: показуємо прев'ю
     if config.is_admin(uid) and st == "bc_wait":
@@ -590,8 +647,8 @@ def report_text(day=None):
         acts.setdefault(name, set()).add(e["user_id"])
     top = sorted(acts.items(), key=lambda x: -len(x[1]))[:10]
     text = T.REPORT.format(
-        date=(today - timedelta(days=1)).strftime("%d.%m"), active=len({e["user_id"] for e in evs}), new=len(new),
-        questions=sum(1 for e in evs if e["ev"] in ("question", "message")),
+        date=(today - timedelta(days=1)).strftime("%d.%m"), active=len({e["user_id"] for e in evs if e["ev"] != "group_q"}), new=len(new),
+        questions=sum(1 for e in evs if e["ev"] in ("question", "message", "group_q")),
         sources="\n".join(f"• {esc(k)}: {v}" for k, v in src.most_common(8)) or T.REPORT_NONE,
         acts="\n".join(f"• {esc(k)}: {len(v)}" for k, v in top) or T.REPORT_NONE)
     if launch:
@@ -659,6 +716,7 @@ def main():
     app.add_handler(CommandHandler("menu", menu_cmd, filters=private))
     app.add_handler(CommandHandler("myid", myid, filters=private))
     posts.add_handlers(app)
+    group.add_handlers(app)
     app.add_handler(CallbackQueryHandler(on_callback))
     if launch:
         launch.add_handlers(app)  # /grupa і задачі продажів за розкладом
