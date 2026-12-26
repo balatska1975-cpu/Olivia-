@@ -1,7 +1,7 @@
 """Кістяк AI-агента в Telegram: меню, про мене, продукти, кабінет, питання власниці, розсилки, фото, подарунок,
 підписка на канал (за бажанням), звіт власниці о 9:00, «Агента оновлено».
 Пости в групи й канал за словом власниці: posts.py і ai.py. Відповіді людям і завдання власниці через Claude: brain.py. Питання в групі: group.py. Ранкові привітання: morning.py.
-Асистент в особистих власниці: assistant.py.
+Асистент в особистих власниці: assistant.py. Публікація в Instagram через Zernio: instagram.py.
 Команди, меню, /admin і /stats: commands.py (список у T.COMMANDS). Копія бази: backup.py.
 Запуск: python bot.py. Тексти в texts.py, налаштування в config.py, база в db.py.
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
@@ -27,6 +27,7 @@ import commands
 import config
 import db
 import group
+import instagram
 import morning
 import posts
 import texts as T
@@ -539,7 +540,7 @@ async def show_admin(chat_id, context, edit_msg=None):
     sources = "\n".join(f"• {esc(src_name(s))}: {n}" for s, n in src) or "• поки нікого"
     text = T.ADMIN_MENU.format(total=total, week=week, sources=sources)
     rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")],
-            [(T.BTN_NEW_POST, "pb:new")], [(T.BTN_MORNING, "mg:show")], [(T.BTN_GROUPS, "pb:groups"), (T.BTN_PLAN, "pb:plan")], [(T.BTN_STATS, "adm")]]
+            [(T.BTN_NEW_POST, "pb:new")], [(T.BTN_IG, "ig:show")], [(T.BTN_MORNING, "mg:show")], [(T.BTN_GROUPS, "pb:groups"), (T.BTN_PLAN, "pb:plan")], [(T.BTN_STATS, "adm")]]
     if launch:
         rows = launch.admin_rows() + rows
     markup = kb(rows)
@@ -610,6 +611,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await assistant.switch(context.bot, uid, data[3:])
     elif config.is_admin(uid) and data.startswith("mg:"):
         await morning.on_callback(context, uid, data)
+    elif config.is_admin(uid) and data.startswith("ig:"):
+        await instagram.on_callback(context, q, uid, data)
     elif config.is_admin(uid) and data.startswith("pb:"):
         await posts.on_callback(context, q, uid, data)
     elif config.is_admin(uid) and data == "adm":
@@ -716,7 +719,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     st = state(uid)
-    order = config.is_admin(uid) and st not in ("bc_wait", "bc_ready") and not st.startswith("ask") and bool(brain.TASK.match(text))
+    order = config.is_admin(uid) and st not in ("bc_wait", "bc_ready") and not st.startswith("ask") and (not st.startswith("ig") or st.endswith(":auto")) and bool(brain.TASK.match(text))
     if order:  # явне завдання («напиши пост про…») не стає ні відповіддю покупчині, ні правкою поста
         context.application.create_task(do_task(context.bot, uid, text), update=update)
         return
@@ -727,7 +730,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             hint = {"bc_wait": T.PLUS_BC_WAIT, "bc_ready": T.PLUS_BC}.get(st) or (T.PLUS_ANSWER if st.startswith("ans:") else "")
             if hint:
                 await msg.reply_text(hint)
-            else:
+            elif not instagram.plus(context, uid):
                 posts.plus(context, uid)
             return
         album, target = (db.kv(f"ans_album:{uid}") or "|").split("|", 1)
@@ -748,6 +751,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         n = len([i for i in db.active_ids() if not config.is_admin(i)])
         await context.bot.send_message(chat_id, T.BC_PREVIEW.format(n=n),
                                        reply_markup=kb([[(T.BTN_SEND, "bc_go")], [(T.BTN_EDIT, "bc_edit"), (T.BTN_NOT_NOW, "bc_no")]]))
+        return
+
+    # Власниця готує пост в Instagram: фото, альбом чи відео, опис або час до прев'ю
+    if config.is_admin(uid) and await instagram.on_message(context, msg, uid):
         return
 
     # Власниця готує пост у групу чи канал: «Опублікуй у …», голосове, фото, зміни до прев'ю
@@ -899,6 +906,7 @@ async def network_job(context):
 async def post_init(app: Application):
     db.init()
     posts.setup()
+    instagram.setup()
     await posts.after_restart(app.bot)
     if launch:
         launch.setup()
@@ -914,7 +922,7 @@ async def post_init(app: Application):
 
 # Кожна команда з T.COMMANDS має тут свою функцію. Меню й /admin оновляться самі.
 HANDLERS = {"start": start, "menu": menu_cmd, "zvyazok": contact_cmd,
-            "admin": commands.admin_cmd, "stats": commands.stats_cmd, "post": post_cmd, "plan": posts.plan_cmd,
+            "admin": commands.admin_cmd, "stats": commands.stats_cmd, "post": post_cmd, "plan": posts.plan_cmd, "instagram": instagram.cmd,
             "pryvitannia": morning_cmd, "rozsylka": broadcast_cmd, "grupy": posts.groups_cmd, "zvit": report_cmd, "asystent": assistant.cmd,
             "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
 
@@ -931,6 +939,7 @@ def main():
     commands.add_handlers(app, HANDLERS, unknown_command)
     backup.add_handlers(app)
     posts.add_handlers(app)
+    instagram.add_handlers(app)
     group.add_handlers(app)
     morning.add_handlers(app)
     app.add_handler(CallbackQueryHandler(on_callback))

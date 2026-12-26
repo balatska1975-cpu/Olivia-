@@ -13,6 +13,11 @@ GEMINI_MODELS = [m.strip() for m in os.environ.get(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()  # Claude: відповіді людям і завдання власниці
 CLAUDE_PEOPLE = "claude-haiku-5-5"   # відповідає людям: найдешевша модель
 CLAUDE_OWNER = "claude-sonnet-5-6"   # пише тексти власниці
+ZERNIO_API_KEY = os.environ.get("ZERNIO_API_KEY", "").strip()  # Instagram через Zernio
+# Адреса агента в інтернеті: звідти Instagram забирає фото й відео. Railway сам дає RAILWAY_PUBLIC_DOMAIN, коли є домен.
+_url = (os.environ.get("PUBLIC_URL", "").strip() or os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()).rstrip("/")
+PUBLIC_URL = "https://" + _url.split("://")[-1] if _url else ""
+PORT = int(os.environ.get("PORT") or 8080) if (os.environ.get("PORT") or "8080").isdigit() else 8080
 TZ = ZoneInfo(os.environ.get("TZ_NAME", "Europe/Kyiv"))
 
 
