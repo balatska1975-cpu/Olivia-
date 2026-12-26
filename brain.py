@@ -142,7 +142,7 @@ PROMISE_START = re.compile(r"\s*(?:(?:я|вже|зараз|тому|тож|то�
 async def _people(rules, data, before, extra):
     """Спільне для особистих і групи. Повертає (відповідь або "" якщо їй не можна вірити, [ключі моделей], чи кликати власницю, усі поля)."""
     know = knowledge()
-    data = {"розмова раніше": [{"хто": T.BRAIN_WHO[r], "текст": t} for r, t in before], **data}
+    data = {"розмова раніше": [{"хто": T.BRAIN_WHO[r], "текст": PRIVATE.sub("(номер приховано)", t)} for r, t in before], **data}
     d = await _ask(config.CLAUDE_PEOPLE, rules + "\n\n" + know, data,
                    _obj(reply={"type": "string"}, models={"type": "array", "items": {"type": "string", "enum": list(T.PRODUCTS)}},
                         to_owner={"type": "boolean"}, **{k: {"type": "boolean"} for k in extra}), 3000, "low", 25)
@@ -165,6 +165,16 @@ async def reply_group(text, before, post="", quoted=""):
     """Те саме для групи. post: пост магазину, під яким питають; quoted: повідомлення агента, на яке відповідають."""
     data = {"пост магазину, під яким пишуть": post, "повідомлення, на яке відповідає людина": quoted, "нове повідомлення": text}
     return await _people(T.BRAIN_PEOPLE + "\n\n" + T.BRAIN_GROUP, {k: v for k, v in data.items() if v}, before, ("answer", "order"))
+
+
+HELLO = re.compile(r"\s*(?:добрий (?:день|вечір|ранок)|доброго (?:дня|ранку|вечора)|вітаю|привіт)[^\w]*", re.I)
+
+
+async def reply_business(text, before):
+    """Особисті повідомлення власниці: відповідь іде з її акаунта. Вітається агент сам, тому привітання Claude прибираємо."""
+    answer, keys, call, d = await _people(T.BRAIN_PEOPLE + "\n\n" + T.BRAIN_BUSINESS, {"нове повідомлення": text}, before, ("answer",))
+    cut = HELLO.sub("", answer, count=1) if HELLO.match(answer) else answer
+    return (cut[:1].upper() + cut[1:] if cut else answer), keys, call, d
 
 
 def with_passed(answer, full, short):
