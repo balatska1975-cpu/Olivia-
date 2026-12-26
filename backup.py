@@ -14,6 +14,7 @@ from telegram.ext import MessageHandler, filters
 
 import config
 import db
+import instagram
 import posts
 import texts as T
 
@@ -24,7 +25,7 @@ NEED = {"users": {"user_id", "name", "username", "src", "joined", "last_seen", "
 # Що після відновлення беремо з ПОТОЧНОЇ бази: щоб нічого не вийшло вдруге і розмови не обірвались
 KEEP = ("report_day", "report_try:", "copy_", "m_sent", "m_shown", "m_plan", "m_next", "m_skip", "remind_day", "gate_warn",
         "version", "admin_list:", "q:", "ai_warn:", "as_")
-FRESH = ("st:", "pv:", "bc_src:", "ans_album:", "album:", "pub_", "net_", "restore:", "thanks:", "gthanks:")  # старе з копії відкидаємо
+FRESH = ("st:", "pv:", "bc_src:", "ans_album:", "album:", "pub_", "net_", "ig_", "restore:", "thanks:", "gthanks:")  # старе з копії відкидаємо
 
 
 # ================== диск ==================
@@ -189,6 +190,7 @@ def merge(path):
     """Готує файл копії до заміни: оновлює старі таблиці й переносить з поточної бази те, що вже відбулось."""
     db.init(path)
     posts.setup(path)
+    instagram.setup(path)
     now = int(time.time())
     with closing(sqlite3.connect(config.DB_PATH)) as live, db.conn(path) as c:
         live.row_factory = sqlite3.Row
@@ -202,6 +204,10 @@ def merge(path):
         c.execute("DELETE FROM dialog")
         for r in live.execute("SELECT id, user_id, role, text, ai, passed, at FROM dialog").fetchall():
             c.execute("INSERT INTO dialog (id, user_id, role, text, ai, passed, at) VALUES (?,?,?,?,?,?,?)", tuple(r))
+        # Пости Instagram беремо поточні: їх розклад і файли живуть поза копією
+        c.execute("DELETE FROM igposts")
+        for r in live.execute("SELECT * FROM igposts").fetchall():
+            c.execute(f"INSERT INTO igposts ({', '.join(r.keys())}) VALUES ({','.join('?' * len(r))})", tuple(r))
         # Пост, який після копії вже вийшов або скасований, лишається таким: удруге не публікуємо
         known = {(r["id"], r["created"]): dict(r) for r in live.execute("SELECT * FROM posts").fetchall()}
         for r in c.execute("SELECT id, created, status, at FROM posts").fetchall():
