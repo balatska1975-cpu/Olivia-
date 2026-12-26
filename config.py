@@ -13,5 +13,12 @@ GEMINI_MODELS = [m.strip() for m in os.environ.get(
 TZ = ZoneInfo(os.environ.get("TZ_NAME", "Europe/Kyiv"))
 
 
+MAIN_ID = ADMIN_IDS[0] if ADMIN_IDS else 0  # головна власниця: тільки їй ідуть копії бази
+
+
 def is_admin(uid):
     return uid in ADMIN_IDS
+
+
+def is_main(uid):
+    return bool(MAIN_ID) and uid == MAIN_ID
