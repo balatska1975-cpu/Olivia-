@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
                       ReplyKeyboardMarkup, ReplyParameters, Update)
 from telegram.constants import ParseMode
-from telegram.error import Forbidden
+from telegram.error import BadRequest, Forbidden, NetworkError
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ContextTypes,
                           MessageHandler, filters)
 
@@ -418,7 +418,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer()
     except Exception:
         pass
-    uid, chat_id, data = update.effective_user.id, q.message.chat_id, q.data or ""
+    uid, chat_id, data = update.effective_user.id, q.message.chat.id, q.data or ""
     if data == "gate":
         if T.CHANNEL and not config.is_admin(uid):
             db.kv(f"gate:{uid}", "")
@@ -708,6 +708,14 @@ async def report_job(context):
 # ================== помилки, запуск ==================
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    e = context.error
+    if update is None and not context.job and isinstance(e, NetworkError) and not isinstance(e, BadRequest):
+        log.warning("network: %s", e)  # обірвався зв'язок з Telegram, агент сам підключається знову
+        now = int(time.time())
+        if not db.kv("net_first"):
+            db.kv("net_first", now)
+        db.kv("net_last", now)
+        return
     log.exception("error", exc_info=context.error)
     try:
         if isinstance(update, Update) and update.effective_chat and update.effective_chat.type == "private":
@@ -715,6 +723,17 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
     await notify_admins(context.bot, T.ADMIN_ERROR.format(err=esc(str(context.error)[:300])))
+
+
+async def network_job(context):
+    """Зв'язок повернувся: про короткий обрив мовчимо, про довгий кажемо власниці один раз."""
+    first, last = int(db.kv("net_first") or 0), int(db.kv("net_last") or 0)
+    if not first or time.time() - last < 120:
+        return
+    db.kv("net_first", "")
+    if last - first >= T.NET_LONG * 60:
+        a, b = (datetime.fromtimestamp(x, config.TZ).strftime("%H:%M") for x in (first, last))
+        await notify_admins(context.bot, T.ADMIN_NET.format(a=a, b=b))
 
 
 async def post_init(app: Application):
@@ -758,6 +777,7 @@ def main():
     app.add_handler(MessageHandler(private & ~filters.COMMAND & ~filters.StatusUpdate.ALL, on_message))
     app.add_handler(MessageHandler(private & filters.COMMAND, unknown_command))
     app.job_queue.run_repeating(report_job, interval=600, first=60)  # звіт о 9:00, один раз на день
+    app.job_queue.run_repeating(network_job, interval=60, first=50)
     app.add_error_handler(on_error)
     log.info("Агент запускається")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)  # повідомлення за час оновлення не губимо
