@@ -11,6 +11,7 @@ from telegram.ext import MessageHandler, filters
 
 import config
 import db
+import morning
 import posts
 import texts as T
 
@@ -35,6 +36,8 @@ def is_question(msg, bot_id):
 
 async def on_group(update, context):
     msg, u = update.effective_message, update.effective_user
+    if msg and msg.is_automatic_forward and posts.chat_row(msg.chat_id):
+        return await morning.on_forward(context.bot, msg)
     if not msg or not u or u.is_bot or msg.sender_chat or msg.is_automatic_forward or config.is_admin(u.id):
         return
     if not posts.chat_row(msg.chat_id) or not is_question(msg, context.bot.id):
