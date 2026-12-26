@@ -1,6 +1,6 @@
 """Кістяк AI-агента в Telegram: меню, про мене, продукти, кабінет, питання власниці, розсилки, фото, подарунок,
 підписка на канал (за бажанням), звіт власниці о 9:00, «Агента оновлено».
-Пости в групи й канал за словом власниці: posts.py і ai.py. Питання в групі: group.py.
+Пости в групи й канал за словом власниці: posts.py і ai.py. Питання в групі: group.py. Ранкові привітання: morning.py.
 Запуск: python bot.py. Тексти в texts.py, налаштування в config.py, база в db.py.
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
 import asyncio
@@ -21,6 +21,7 @@ from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler,
 import config
 import db
 import group
+import morning
 import posts
 import texts as T
 
@@ -266,6 +267,8 @@ async def after_start(context, chat_id, uid, src, is_new):
         pass  # продажі: картка запуску, воронка-магніт або тест за міткою
     elif src in T.PRODUCTS:
         await show_product(chat_id, context, src)
+    elif src in ("group", "morning"):  # кнопка «Подивитися піжами» обіцяє саме піжами
+        await show_products(chat_id, context, uid=uid)
     elif src == "ask":
         await ask_start(chat_id, context, uid)
     elif src == "about":
@@ -370,7 +373,7 @@ async def show_admin(chat_id, context, edit_msg=None):
     sources = "\n".join(f"• {esc(src_name(s))}: {n}" for s, n in src) or "• поки нікого"
     text = T.ADMIN_MENU.format(total=total, week=week, sources=sources)
     rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")],
-            [(T.BTN_NEW_POST, "pb:new")], [(T.BTN_GROUPS, "pb:groups"), (T.BTN_PLAN, "pb:plan")], [(T.BTN_STATS, "adm")]]
+            [(T.BTN_NEW_POST, "pb:new")], [(T.BTN_MORNING, "mg:show")], [(T.BTN_GROUPS, "pb:groups"), (T.BTN_PLAN, "pb:plan")], [(T.BTN_STATS, "adm")]]
     if launch:
         rows = launch.admin_rows() + rows
     markup = kb(rows)
@@ -432,6 +435,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif config.is_admin(uid) and data == "ans_no":
         state(uid, "")
         await context.bot.send_message(chat_id, T.ANSWER_NO, reply_markup=kb_bottom(uid))
+    elif config.is_admin(uid) and data.startswith("mg:"):
+        await morning.on_callback(context, uid, data)
     elif config.is_admin(uid) and data.startswith("pb:"):
         await posts.on_callback(context, q, uid, data)
     elif config.is_admin(uid) and data == "adm":
@@ -717,6 +722,7 @@ def main():
     app.add_handler(CommandHandler("myid", myid, filters=private))
     posts.add_handlers(app)
     group.add_handlers(app)
+    morning.add_handlers(app)
     app.add_handler(CallbackQueryHandler(on_callback))
     if launch:
         launch.add_handlers(app)  # /grupa і задачі продажів за розкладом
