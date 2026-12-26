@@ -269,8 +269,7 @@ def for_ai(uid, msg):
     last = db.talk(uid, ("user", "agent", "owner"), n=1)
     if last and last[0][0] == "owner":  # Ольга щойно відповіла: людина пише саме їй
         return False
-    day = datetime.now(config.TZ).replace(hour=0, minute=0, second=0, microsecond=0)
-    return db.ai_count(uid, int(day.timestamp())) < T.AI_LIMIT_DAY
+    return brain.left_today(uid)
 
 
 async def talk(context, msg, u):
@@ -286,25 +285,17 @@ async def talk(context, msg, u):
             db.log_ev(u.id, "ai_q")
             text, keys, call = await with_typing(bot, msg.chat_id, brain.reply(msg.text, before))
         except brain.BrainError as e:  # людина збою не бачить: повідомлення йде власниці
-            await brain_warn(bot, e)
+            await brain.warn(bot, e)
             await msg.reply_text(T.ASK_SENT if await pass_to_owner(bot, u, rid) else T.ERROR_USER, reply_markup=kb_bottom(u.id))
             return
         text = text or T.AI_UNSURE
         if call:
             done = await pass_to_owner(bot, u, rid)
-            text += "\n\n" + (T.AI_PASSED if done else T.ERROR_USER)
+            text = brain.with_passed(text, T.AI_PASSED, T.AI_PASSED_SHORT) if done else text + "\n\n" + T.ERROR_USER
         db.say_add(u.id, "agent", text)
         rows = [[(T.PRODUCTS[k][0], f"prod:{k}")] for k in keys]
         rows.append(([] if call else [(T.BTN_PASS, f"ai:pass:{rid}")]) + [(T.BTN_HOME, "home")])
         await msg.reply_text(text, reply_markup=kb(rows), disable_web_page_preview=True)
-
-
-async def brain_warn(bot, e):
-    """Причину збою власниця отримує раз на день."""
-    day = datetime.now(config.TZ).strftime("%Y-%m-%d")
-    if db.kv(f"ai_warn:{e.kind}") != day:
-        db.kv(f"ai_warn:{e.kind}", day)
-        await notify_admins(bot, T.BRAIN_WARN.format(why=e))
 
 
 async def pass_button(bot, u, chat_id, rid):
@@ -839,7 +830,7 @@ def report_text(day=None):
         acts.setdefault(name, set()).add(e["user_id"])
     top = sorted(acts.items(), key=lambda x: -len(x[1]))[:10]
     text = T.REPORT.format(
-        date=(today - timedelta(days=1)).strftime("%d.%m"), active=len({e["user_id"] for e in evs if e["ev"] != "group_q"}), new=len(new),
+        date=(today - timedelta(days=1)).strftime("%d.%m"), active=len({e["user_id"] for e in evs if e["ev"] != "group_q" and (e["ev"], e["extra"]) != ("ai_q", "group")}), new=len(new),
         questions=sum(1 for e in evs if e["ev"] in ("question", "message", "group_q")),
         ai=sum(1 for e in evs if e["ev"] == "ai_q"),
         sources="\n".join(f"• {esc(k)}: {v}" for k, v in src.most_common(8)) or T.REPORT_NONE,

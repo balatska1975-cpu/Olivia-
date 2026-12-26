@@ -1,7 +1,9 @@
 """ШІ (Google Gemini): розшифровує голосові й розбирає команди власниці щодо постів. Ключ лише в Railway: GEMINI_API_KEY."""
+import asyncio
 import base64
 import json
 import logging
+import time
 
 import httpx
 
@@ -22,16 +24,21 @@ async def _post(url, headers, body):
     return r.status_code, r.text
 
 
-async def _ask(parts, check):
-    """Питає моделі по черзі. check(текст) повертає результат або кидає ValueError, якщо відповідь негодяща."""
+async def _ask(parts, check, limit=90):
+    """Питає моделі по черзі, усі разом не довше за limit секунд. check(текст) повертає результат або кидає ValueError, якщо відповідь негодяща."""
     if not config.GEMINI_API_KEY:
         raise AIError(T.AI_NO_KEY)
-    why = T.AI_DOWN
-    for model in config.GEMINI_MODELS:
+    why, end = T.AI_DOWN, time.monotonic() + limit
+    for i, model in enumerate(config.GEMINI_MODELS, 1):
+        left = end - time.monotonic()
+        if left < 2:
+            break
+        if i < len(config.GEMINI_MODELS):  # перша модель не забирає весь час: лишаємо і наступній
+            left = min(left, limit * 0.6)
         try:
-            code, raw = await _post(URL.format(model=model), {"x-goog-api-key": config.GEMINI_API_KEY},
-                                    {"contents": [{"role": "user", "parts": parts}]})
-        except httpx.HTTPError as e:
+            code, raw = await asyncio.wait_for(_post(URL.format(model=model), {"x-goog-api-key": config.GEMINI_API_KEY},
+                                    {"contents": [{"role": "user", "parts": parts}]}), left)
+        except (httpx.HTTPError, asyncio.TimeoutError) as e:
             log.warning("gemini %s: %s", model, type(e).__name__)
             continue
         if code != 200:
@@ -66,4 +73,4 @@ def _json(text):
 
 async def parse(message_html, groups, now_text, draft=None):
     data = {"зараз": now_text, "підключені групи": groups, "поточний пост": draft, "повідомлення власниці": message_html}
-    return await _ask([{"text": T.AI_POST + "\n\n" + json.dumps(data, ensure_ascii=False, indent=1)}], _json)
+    return await _ask([{"text": T.AI_POST + "\n\n" + json.dumps(data, ensure_ascii=False, indent=1)}], _json, limit=30)

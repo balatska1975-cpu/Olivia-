@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from html.parser import HTMLParser
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.constants import ChatAction, ParseMode
+from telegram.constants import ParseMode
 from telegram.error import BadRequest, ChatMigrated, Forbidden, NetworkError, RetryAfter, TelegramError
 from telegram.ext import ChatMemberHandler, MessageHandler, filters
 
@@ -24,6 +24,7 @@ log = logging.getLogger("agent.posts")
 HTML = ParseMode.HTML
 LATE = 3600        # заплановане із запізненням понад годину саме не виходить
 on_task = None     # функція з bot.py для завдань голосом
+_busy = {}         # скільки прев'ю власниці зараз готується: «+» у цю мить нічого не публікує
 _locks = {}        # повідомлення однієї власниці обробляємо по черзі
 
 
@@ -548,13 +549,17 @@ async def on_message(context, msg, uid):
     mine = bool(PUB.match(words) or POLL.match(words))
     if not mine and (asking or not (draft or voice or msg.photo)):
         return False
+    _busy[uid] = _busy.get(uid, 0) + 1
     context.application.create_task(_work(context.bot, msg, uid, seen(uid)))
     return True
 
 
 async def _work(bot, msg, uid, pv):
-    async with _locks.setdefault(uid, asyncio.Lock()):
-        await _handle(bot, msg, uid, pv)
+    try:
+        async with _locks.setdefault(uid, asyncio.Lock()):
+            await _handle(bot, msg, uid, pv)
+    finally:
+        _busy[uid] -= 1
 
 
 def seen(uid):
@@ -563,10 +568,12 @@ def seen(uid):
 
 
 def plus(context, uid):
-    """«+» публікує останнє прев'ю. Якщо в цю мить ще готується зміна, спершу дочекаємось її."""
-    pv = seen(uid)
+    """«+» публікує останнє прев'ю. Якщо в цю мить ще готується нове, кажемо зачекати."""
+    pv, busy = seen(uid), _busy.get(uid)
 
     async def work():
+        if busy:
+            return await say(context.bot, uid, T.P_PLUS_EARLY)
         async with _locks.setdefault(uid, asyncio.Lock()):
             await _plus(context.bot, uid, pv)
     context.application.create_task(work())
@@ -667,10 +674,7 @@ async def _handle(bot, msg, uid, pv):
         return await say(bot, uid, T.P_NO_CHATS)
     now = datetime.now(config.TZ)
     if not voice:
-        try:
-            await bot.send_chat_action(uid, ChatAction.TYPING)
-        except TelegramError:
-            pass
+        await say(bot, uid, T.P_WAIT)
     by_ai = True
     try:
         d = await ai.parse(raw, [r["title"] for r in rows], f"{now:%Y-%m-%d %H:%M}, {T.WEEKDAYS[now.weekday()]}",
