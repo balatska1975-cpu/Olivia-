@@ -402,6 +402,9 @@ async def after_start(context, chat_id, uid, src, is_new):
         pass  # продажі: картка запуску, воронка-магніт або тест за міткою
     elif src in T.PRODUCTS:
         await show_product(chat_id, context, src)
+    elif src in T.SOLD:  # старе посилання на продану модель
+        await context.bot.send_message(chat_id, T.PRODUCT_GONE)
+        await show_products(chat_id, context, uid=uid)
     elif src in ("group", "morning"):  # кнопка «Подивитися піжами» обіцяє саме піжами
         await show_products(chat_id, context, uid=uid)
     elif src == "ask":

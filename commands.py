@@ -99,6 +99,8 @@ async def admin_cmd(update, context):
 def src_name(src):
     if src in T.PRODUCTS:
         return f"модель «{T.PRODUCTS[src][0]}»"
+    if src in T.SOLD:
+        return f"модель «{T.SOLD[src]}»"
     return T.SRC_NAMES.get(src or "", src)
 
 
