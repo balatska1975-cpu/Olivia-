@@ -7,6 +7,7 @@ import asyncio
 import html
 import logging
 import os
+import time
 from collections import Counter
 from datetime import datetime, timedelta
 
@@ -147,11 +148,61 @@ async def send_album(bot, chat_id, rels):
 # ================== власниці ==================
 
 async def notify_admins(bot, text, **k):
+    """Повертає, скільком власницям дійшло."""
+    ok = 0
     for a in config.ADMIN_IDS:
         try:
             await bot.send_message(a, text, parse_mode=HTML, disable_web_page_preview=True, **k)
+            ok += 1
         except Exception as e:
             log.warning("admin notify %s: %s", a, e)
+    return ok
+
+
+def src_name(src):
+    return T.SRC_NAMES.get(src or "", src)
+
+
+def topic_name(topic):
+    title = launch.topic_title(topic) if launch else ""
+    if title or topic in T.PRODUCTS:
+        return title or T.PRODUCTS[topic][0]
+    return T.TOPICS.get(topic) or T.TOPIC_GONE.format(key=topic)
+
+
+async def to_owner(context, msg, u, head, topic="", thank=False):
+    """Передає повідомлення людини власниці. Відповідь через «Відповісти» повернеться цій людині.
+    Альбом приходить частинами: заголовок і «Дякую» тільки до першої. thank=True дякує завжди, інакше раз на 2 хвилини.
+    Повертає (чи дійшло власниці, чи це продовження альбому)."""
+    bot, text = context.bot, msg.text or ""
+    if len(text) > 3000:  # дуже довге не вміститься під заголовок: пересилаємо цілим нижче
+        text = ""
+    more = bool(msg.media_group_id) and db.kv(f"album:{u.id}") == msg.media_group_id
+    if msg.media_group_id:
+        db.kv(f"album:{u.id}", msg.media_group_id)
+    ok = False
+    head = head.format(who=who(u), uid=u.id, text=esc(text or msg.caption or T.FILE_BELOW))
+    if topic:
+        head = f"Тема: <b>{esc(topic_name(topic))}</b>\n" + head
+    for a in config.ADMIN_IDS:
+        try:
+            if not more:
+                m = await bot.send_message(a, head, parse_mode=HTML)
+                db.kv(f"q:{m.message_id}", u.id)
+                ok = ok or bool(text)
+            if not text:
+                m2 = await bot.copy_message(a, msg.chat_id, msg.message_id)
+                db.kv(f"q:{m2.message_id}", u.id)
+                ok = True
+        except Exception as e:
+            log.warning("to owner: %s", e)
+    now = int(time.time())
+    if not ok:
+        await msg.reply_text(T.ERROR_USER)
+    elif not more and (thank or now - int(db.kv(f"thanks:{u.id}") or 0) > 120):
+        db.kv(f"thanks:{u.id}", now)  # на кілька повідомлень поспіль дякуємо один раз
+        await msg.reply_text(T.ASK_SENT, reply_markup=kb_bottom(u.id))
+    return ok, more
 
 
 # ================== підписка на канал (за бажанням) ==================
@@ -196,7 +247,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                    kb_bottom(u.id), T.PHOTOS.get("welcome"))
         total, _, _ = db.stats()
         if not config.is_admin(u.id):
-            await notify_admins(context.bot, T.ADMIN_NEW_USER.format(who=who(u), src=esc(src or "напряму"), total=total))
+            await notify_admins(context.bot, T.ADMIN_NEW_USER.format(who=who(u), src=esc(src_name(src)), total=total))
     else:
         await update.message.reply_text(T.WELCOME_BACK.format(name=esc(u.first_name)), parse_mode=HTML,
                                         reply_markup=kb_bottom(u.id))
@@ -315,7 +366,7 @@ async def ask_start(chat_id, context, uid, topic=""):
 
 async def show_admin(chat_id, context, edit_msg=None):
     total, week, src = db.stats()
-    sources = "\n".join(f"• {esc(s)}: {n}" for s, n in src) or "• поки нікого"
+    sources = "\n".join(f"• {esc(src_name(s))}: {n}" for s, n in src) or "• поки нікого"
     text = T.ADMIN_MENU.format(total=total, week=week, sources=sources)
     rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")],
             [(T.BTN_GROUPS, "pb:groups"), (T.BTN_PLAN, "pb:plan")], [(T.BTN_STATS, "adm")]]
@@ -364,7 +415,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_about(chat_id, context, uid)
     elif data == "products":
         await show_products(chat_id, context, q.message, uid)
-    elif data.startswith("prod:") and data[5:] in T.PRODUCTS:
+    elif data.startswith("prod:") and data[5:] not in T.PRODUCTS:  # кнопка зі старого повідомлення
+        await context.bot.send_message(chat_id, T.PRODUCT_GONE)
+        await show_products(chat_id, context, uid=uid)
+    elif data.startswith("prod:"):
         db.log_ev(uid, "product", data[5:])
         await show_product(chat_id, context, data[5:], q.message)
     elif data.startswith("write:"):
@@ -394,6 +448,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state(uid, "")
         db.kv(f"bc_src:{uid}", "")
         await context.bot.send_message(chat_id, T.BC_CANCELLED, reply_markup=kb_bottom(uid))
+    else:  # невідома або стара кнопка: не мовчимо
+        await context.bot.send_message(chat_id, T.MENU_HINT, reply_markup=kb_bottom(uid))
 
 
 # ================== повідомлення людей ==================
@@ -463,30 +519,27 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if st.startswith("ask"):
         topic = st.split(":", 1)[1] if ":" in st else ""
         state(uid, "")
-        db.log_ev(uid, "question", topic)
-        head = T.ADMIN_QUESTION.format(who=who(u), uid=uid, text=esc(text or msg.caption or "(голосове чи файл нижче)"))
-        if topic:
-            title = launch.topic_title(topic) if launch else ""
-            title = title or T.PRODUCTS.get(topic, (topic,))[0]
-            head = f"Тема: <b>{esc(title)}</b>\n" + head
-        for a in config.ADMIN_IDS:
-            try:
-                m = await context.bot.send_message(a, head, parse_mode=HTML)
-                db.kv(f"q:{m.message_id}", uid)
-                if not text:
-                    m2 = await context.bot.copy_message(a, chat_id, msg.message_id)
-                    db.kv(f"q:{m2.message_id}", uid)
-            except Exception as e:
-                log.warning("question to admin: %s", e)
-        await msg.reply_text(T.ASK_SENT, reply_markup=kb_bottom(uid))
+        ok, _ = await to_owner(context, msg, u, T.ADMIN_QUESTION, topic, thank=True)
+        if ok:
+            db.log_ev(uid, "question", topic)
         return
 
     # 5) Кодові слова продажів (воронки, тест) і службові повідомлення власниці, якщо підключено систему продажів
     if launch and await launch.on_message(context, msg, u):
         return
 
-    # 6) Усе інше: м'яко повертаємо в меню
-    await msg.reply_text(T.UNKNOWN, reply_markup=kb_bottom(uid))
+    # 6) Усе інше від людей передаємо власниці, щоб жодне «Дякую, беру!» не загубилось
+    if config.is_admin(uid):
+        await msg.reply_text(T.UNKNOWN_ADMIN, reply_markup=kb_bottom(uid))
+        return
+    ok, more = await to_owner(context, msg, u, T.ADMIN_MESSAGE)
+    if ok and not more:
+        db.log_ev(uid, "message")
+
+
+async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message:
+        await update.message.reply_text(T.MENU_HINT, reply_markup=kb_bottom(update.effective_user.id))
 
 
 # ================== розсилка ==================
@@ -528,7 +581,7 @@ def report_text(day=None):
         evs = [dict(r) for r in c.execute("SELECT user_id, ev, extra FROM events WHERE at>=? AND at<?", (a, b)).fetchall()]
     admins = set(config.ADMIN_IDS)
     evs = [e for e in evs if e["user_id"] not in admins and e["user_id"]]
-    src = Counter((r["src"] if r["src"] not in ("", "direct") else "напряму") for r in new)
+    src = Counter(src_name(r["src"]) for r in new)
     acts = {}
     for e in evs:
         name = T.EV_NAMES.get(e["ev"], e["ev"])
@@ -538,7 +591,7 @@ def report_text(day=None):
     top = sorted(acts.items(), key=lambda x: -len(x[1]))[:10]
     text = T.REPORT.format(
         date=(today - timedelta(days=1)).strftime("%d.%m"), active=len({e["user_id"] for e in evs}), new=len(new),
-        questions=sum(1 for e in evs if e["ev"] == "question"),
+        questions=sum(1 for e in evs if e["ev"] in ("question", "message")),
         sources="\n".join(f"• {esc(k)}: {v}" for k, v in src.most_common(8)) or T.REPORT_NONE,
         acts="\n".join(f"• {esc(k)}: {len(v)}" for k, v in top) or T.REPORT_NONE)
     if launch:
@@ -553,8 +606,14 @@ async def report_job(context):
     day = now.strftime("%Y-%m-%d")
     if db.kv("report_day") == day:
         return
+    text = report_text(now)
     db.kv("report_day", day)  # ДО відправки: після перезапуску другого звіту не буде
-    await notify_admins(context.bot, report_text(now))
+    if await notify_admins(context.bot, text):
+        return
+    tries = int(db.kv(f"report_try:{day}") or 0) + 1  # не дійшло: ще раз за 10 хвилин, до 6 спроб
+    db.kv(f"report_try:{day}", tries)
+    if tries < 6:
+        db.kv("report_day", "")
 
 
 # ================== помилки, запуск ==================
@@ -594,6 +653,8 @@ def main():
         raise SystemExit("Немає BOT_TOKEN. Додайте його в Railway → Variables.")
     app = ApplicationBuilder().token(config.BOT_TOKEN).post_init(post_init).build()
     private = filters.ChatType.PRIVATE  # у групах агент мовчить, там тільки пости власниці
+    # Переслане повідомлення, що починається з «/», це не команда, а звичайний пост
+    app.add_handler(MessageHandler(private & filters.FORWARDED & filters.COMMAND, on_message))
     app.add_handler(CommandHandler("start", start, filters=private))
     app.add_handler(CommandHandler("menu", menu_cmd, filters=private))
     app.add_handler(CommandHandler("myid", myid, filters=private))
@@ -602,10 +663,11 @@ def main():
     if launch:
         launch.add_handlers(app)  # /grupa і задачі продажів за розкладом
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_message))
+    app.add_handler(MessageHandler(private & filters.COMMAND, unknown_command))
     app.job_queue.run_repeating(report_job, interval=600, first=60)  # звіт о 9:00, один раз на день
     app.add_error_handler(on_error)
     log.info("Агент запускається")
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)  # повідомлення за час оновлення не губимо
 
 
 if __name__ == "__main__":

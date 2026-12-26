@@ -670,7 +670,7 @@ async def on_callback(context, q, uid, data):
         return
     p = post(int(parts[2]))
     if not p or p["owner"] != uid:
-        return
+        return await say(bot, uid, T.P_DONE_ALREADY)
     pid = p["id"]
     if act == "open":  # запланований пост: знімаємо з розкладу і показуємо
         if not move(pid, "scheduled", "draft"):

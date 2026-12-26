@@ -25,6 +25,10 @@ def init():
             joined INTEGER, last_seen INTEGER, blocked INTEGER DEFAULT 0)""")
         c.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS events (user_id INTEGER, ev TEXT, extra TEXT, at INTEGER)")
+        # Раніше «напряму» записувалось як direct і змішувалось з міткою ?start=direct. Один раз переносимо старі записи.
+        if not c.execute("SELECT 1 FROM kv WHERE key='src_split'").fetchone():
+            c.execute("UPDATE users SET src='' WHERE src='direct'")
+            c.execute("INSERT INTO kv (key, value) VALUES ('src_split', '1')")
 
 
 def touch_user(uid, name, username, src=""):
@@ -37,7 +41,7 @@ def touch_user(uid, name, username, src=""):
                       (name, username, now, uid))
             return False
         c.execute("INSERT INTO users (user_id, name, username, src, joined, last_seen) VALUES (?,?,?,?,?,?)",
-                  (uid, name, username, src or "direct", now, now))
+                  (uid, name, username, src or "", now, now))
         return True
 
 
