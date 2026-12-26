@@ -1,5 +1,6 @@
 """Кістяк AI-агента в Telegram: меню, про мене, продукти, кабінет, питання власниці, розсилки, фото, подарунок,
 підписка на канал (за бажанням), звіт власниці о 9:00, «Агента оновлено».
+Пости в групи й канал за словом власниці: posts.py і ai.py.
 Запуск: python bot.py. Тексти в texts.py, налаштування в config.py, база в db.py.
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
 import asyncio
@@ -18,6 +19,7 @@ from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler,
 
 import config
 import db
+import posts
 import texts as T
 
 # Додаток продажів: якщо в папці є launch.py, агент уміє запуски й оплату. Помилки в ньому не ховаємо.
@@ -315,7 +317,8 @@ async def show_admin(chat_id, context, edit_msg=None):
     total, week, src = db.stats()
     sources = "\n".join(f"• {esc(s)}: {n}" for s, n in src) or "• поки нікого"
     text = T.ADMIN_MENU.format(total=total, week=week, sources=sources)
-    rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")], [(T.BTN_STATS, "adm")]]
+    rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")],
+            [(T.BTN_GROUPS, "pb:groups"), (T.BTN_PLAN, "pb:plan")], [(T.BTN_STATS, "adm")]]
     if launch:
         rows = launch.admin_rows() + rows
     markup = kb(rows)
@@ -369,6 +372,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "ask_cancel":
         state(uid, "")
         await context.bot.send_message(chat_id, T.ASK_CANCELLED, reply_markup=kb_bottom(uid))
+    elif config.is_admin(uid) and data.startswith("pb:"):
+        await posts.on_callback(context, q, uid, data)
     elif config.is_admin(uid) and data == "adm":
         await show_admin(chat_id, context, q.message)
     elif config.is_admin(uid) and data == "report":
@@ -448,6 +453,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         n = len([i for i in db.active_ids() if not config.is_admin(i)])
         await context.bot.send_message(chat_id, T.BC_PREVIEW.format(n=n),
                                        reply_markup=kb([[(T.BTN_SEND, "bc_go")], [(T.BTN_EDIT, "bc_edit"), (T.BTN_NOT_NOW, "bc_no")]]))
+        return
+
+    # Власниця готує пост у групу чи канал: «Опублікуй у …», голосове, фото, зміни до прев'ю
+    if config.is_admin(uid) and await posts.on_message(context, msg, uid):
         return
 
     # 4) Людина ставить питання: передаємо власниці
@@ -562,13 +571,16 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 async def post_init(app: Application):
     db.init()
+    posts.setup()
+    await posts.after_restart(app.bot)
     if launch:
         launch.setup()
     await app.bot.set_my_commands([BotCommand("start", "Почати"), BotCommand("menu", "Меню")])
     for a in config.ADMIN_IDS:
         try:
             await app.bot.set_my_commands([BotCommand("start", "Почати"), BotCommand("menu", "Меню"),
-                                           BotCommand("myid", "Мій Telegram ID")], scope=BotCommandScopeChat(a))
+                                           BotCommand("grupy", "Підключені групи й канал"),
+                                           BotCommand("plan", "Заплановані пости"), BotCommand("myid", "Мій Telegram ID")], scope=BotCommandScopeChat(a))
         except Exception as e:
             log.warning("admin commands %s: %s", a, e)
     # «Агента оновлено»: один раз на кожну нову версію з texts.VERSION
@@ -581,9 +593,11 @@ def main():
     if not config.BOT_TOKEN:
         raise SystemExit("Немає BOT_TOKEN. Додайте його в Railway → Variables.")
     app = ApplicationBuilder().token(config.BOT_TOKEN).post_init(post_init).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("menu", menu_cmd))
-    app.add_handler(CommandHandler("myid", myid))
+    private = filters.ChatType.PRIVATE  # у групах агент мовчить, там тільки пости власниці
+    app.add_handler(CommandHandler("start", start, filters=private))
+    app.add_handler(CommandHandler("menu", menu_cmd, filters=private))
+    app.add_handler(CommandHandler("myid", myid, filters=private))
+    posts.add_handlers(app)
     app.add_handler(CallbackQueryHandler(on_callback))
     if launch:
         launch.add_handlers(app)  # /grupa і задачі продажів за розкладом

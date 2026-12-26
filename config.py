@@ -6,6 +6,10 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 # Telegram ID власниці (можна кілька через кому). Дізнатися свій ID: напишіть агенту /myid.
 ADMIN_IDS = [int(x) for x in os.environ.get("ADMIN_ID", "").replace(" ", "").split(",") if x.strip().isdigit()]
 DB_PATH = os.environ.get("DB_PATH", "bot.db")  # на Railway: /data/bot.db (диск Volume у /data)
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()  # ШІ для постів: голосові й оформлення тексту
+# Моделі по черзі: якщо перша зайнята чи недоступна, агент пробує наступну
+GEMINI_MODELS = [m.strip() for m in os.environ.get(
+    "GEMINI_MODEL", "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite").split(",") if m.strip()]
 TZ = ZoneInfo(os.environ.get("TZ_NAME", "Europe/Kyiv"))
 
 
