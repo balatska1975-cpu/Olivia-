@@ -1,6 +1,7 @@
 """Кістяк AI-агента в Telegram: меню, про мене, продукти, кабінет, питання власниці, розсилки, фото, подарунок,
 підписка на канал (за бажанням), звіт власниці о 9:00, «Агента оновлено».
 Пости в групи й канал за словом власниці: posts.py і ai.py. Відповіді людям і завдання власниці через Claude: brain.py. Питання в групі: group.py. Ранкові привітання: morning.py.
+Асистент в особистих власниці: assistant.py.
 Команди, меню, /admin і /stats: commands.py (список у T.COMMANDS). Копія бази: backup.py.
 Запуск: python bot.py. Тексти в texts.py, налаштування в config.py, база в db.py.
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
@@ -19,6 +20,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ContextTypes,
                           MessageHandler, filters)
 
+import assistant
 import backup
 import brain
 import commands
@@ -600,6 +602,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif config.is_admin(uid) and data == "ans_no":
         state(uid, "")
         await context.bot.send_message(chat_id, T.ANSWER_NO, reply_markup=kb_bottom(uid))
+    elif config.is_admin(uid) and data in ("as:on", "as:off"):
+        await posts._no_buttons(context.bot, uid, q.message.message_id)
+        await assistant.switch(context.bot, uid, data[3:])
     elif config.is_admin(uid) and data.startswith("mg:"):
         await morning.on_callback(context, uid, data)
     elif config.is_admin(uid) and data.startswith("pb:"):
@@ -830,8 +835,8 @@ def report_text(day=None):
         acts.setdefault(name, set()).add(e["user_id"])
     top = sorted(acts.items(), key=lambda x: -len(x[1]))[:10]
     text = T.REPORT.format(
-        date=(today - timedelta(days=1)).strftime("%d.%m"), active=len({e["user_id"] for e in evs if e["ev"] != "group_q" and (e["ev"], e["extra"]) != ("ai_q", "group")}), new=len(new),
-        questions=sum(1 for e in evs if e["ev"] in ("question", "message", "group_q")),
+        date=(today - timedelta(days=1)).strftime("%d.%m"), active=len({e["user_id"] for e in evs if e["ev"] not in ("group_q", "biz_q") and e["extra"] not in ("group", "biz")}), new=len(new),
+        questions=sum(1 for e in evs if e["ev"] in ("question", "message", "group_q", "biz_q")),
         ai=sum(1 for e in evs if e["ev"] == "ai_q"),
         sources="\n".join(f"• {esc(k)}: {v}" for k, v in src.most_common(8)) or T.REPORT_NONE,
         acts="\n".join(f"• {esc(k)}: {len(v)}" for k, v in top) or T.REPORT_NONE)
@@ -870,7 +875,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
         return
     log.exception("error", exc_info=context.error)
     try:
-        if isinstance(update, Update) and update.effective_chat and update.effective_chat.type == "private":
+        if isinstance(update, Update) and not update.business_message and update.effective_chat and update.effective_chat.type == "private":
             await context.bot.send_message(update.effective_chat.id, T.ERROR_USER)
     except Exception:
         pass
@@ -907,7 +912,7 @@ async def post_init(app: Application):
 # Кожна команда з T.COMMANDS має тут свою функцію. Меню й /admin оновляться самі.
 HANDLERS = {"start": start, "menu": menu_cmd, "zvyazok": contact_cmd,
             "admin": commands.admin_cmd, "stats": commands.stats_cmd, "post": post_cmd, "plan": posts.plan_cmd,
-            "pryvitannia": morning_cmd, "rozsylka": broadcast_cmd, "grupy": posts.groups_cmd, "zvit": report_cmd,
+            "pryvitannia": morning_cmd, "rozsylka": broadcast_cmd, "grupy": posts.groups_cmd, "zvit": report_cmd, "asystent": assistant.cmd,
             "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
 
 
@@ -917,6 +922,7 @@ def main():
     posts.on_task = do_task
     app = ApplicationBuilder().token(config.BOT_TOKEN).post_init(post_init).build()
     private = filters.ChatType.PRIVATE  # у групах агент мовчить, там тільки пости власниці
+    assistant.add_handlers(app)
     # Переслане повідомлення, що починається з «/», це не команда, а звичайний пост
     app.add_handler(MessageHandler(private & filters.FORWARDED & filters.COMMAND, on_message))
     commands.add_handlers(app, HANDLERS, unknown_command)
