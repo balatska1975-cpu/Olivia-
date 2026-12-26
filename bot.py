@@ -1,6 +1,6 @@
 """Кістяк AI-агента в Telegram: меню, про мене, продукти, кабінет, питання власниці, розсилки, фото, подарунок,
 підписка на канал (за бажанням), звіт власниці о 9:00, «Агента оновлено».
-Пости в групи й канал за словом власниці: posts.py і ai.py. Питання в групі: group.py. Ранкові привітання: morning.py.
+Пости в групи й канал за словом власниці: posts.py і ai.py. Відповіді людям і завдання власниці через Claude: brain.py. Питання в групі: group.py. Ранкові привітання: morning.py.
 Команди, меню, /admin і /stats: commands.py (список у T.COMMANDS). Копія бази: backup.py.
 Запуск: python bot.py. Тексти в texts.py, налаштування в config.py, база в db.py.
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
@@ -14,12 +14,13 @@ from datetime import datetime, timedelta
 
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
                       ReplyKeyboardMarkup, ReplyParameters, Update)
-from telegram.constants import ParseMode
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Forbidden, NetworkError
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ContextTypes,
                           MessageHandler, filters)
 
 import backup
+import brain
 import commands
 import config
 import db
@@ -48,13 +49,13 @@ def main_button():
 
 
 def menu_buttons():
-    b = [main_button(), T.BTN_MAIN, T.BTN_PRODUCTS, T.BTN_ASK, T.BTN_CABINET, T.BTN_CONTACTS, T.BTN_ADMIN]
+    b = [main_button(), T.BTN_MAIN, T.BTN_PRODUCTS, T.BTN_HELP, T.BTN_ASK_OLD, T.BTN_CABINET, T.BTN_CONTACTS, T.BTN_ADMIN]
     return set(b)
 
 
 def kb_bottom(uid):
     """Нижнє меню: широка головна кнопка зверху, далі по 2 в ряд. Власниці ще «Керування»."""
-    rows = [[main_button()], [T.BTN_PRODUCTS, T.BTN_ASK], [T.BTN_CABINET, T.BTN_CONTACTS]]
+    rows = [[main_button()], [T.BTN_PRODUCTS, T.BTN_HELP], [T.BTN_CABINET, T.BTN_CONTACTS]]
     if config.is_admin(uid):
         rows.append([T.BTN_ADMIN])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
@@ -174,6 +175,14 @@ def topic_name(topic):
     return T.TOPICS.get(topic) or T.TOPIC_GONE.format(key=topic)
 
 
+def before_text(uid, before=None):
+    """Кілька попередніх повідомлень розмови, щоб власниця бачила, про що йшлося."""
+    names = {"user": "Людина", "agent": "Агент", "owner": "Ви"}
+    rows = [f"<b>{names[r]}:</b> {esc(t[:200] + ('…' if len(t) > 200 else ''))}"
+            for r, t in db.talk(uid, ("user", "agent", "owner"), n=4, before=before)]
+    return T.ADMIN_BEFORE.format(rows="\n".join(rows)) if rows else ""
+
+
 async def to_owner(context, msg, u, head, topic="", thank=False):
     """Передає повідомлення людини власниці. Відповідь через «Відповісти» повернеться цій людині.
     Альбом приходить частинами: заголовок і «Дякую» тільки до першої. thank=True дякує завжди, інакше раз на 2 хвилини.
@@ -185,7 +194,7 @@ async def to_owner(context, msg, u, head, topic="", thank=False):
     if msg.media_group_id:
         db.kv(f"album:{u.id}", msg.media_group_id)
     ok = False
-    head = head.format(who=who(u), uid=u.id, text=esc(text or msg.caption or T.FILE_BELOW))
+    head = head.format(who=who(u), uid=u.id, text=esc(text or msg.caption or T.FILE_BELOW), before=before_text(u.id))
     if topic:
         head = f"Тема: <b>{esc(topic_name(topic))}</b>\n" + head
     for a in config.ADMIN_IDS:
@@ -201,12 +210,143 @@ async def to_owner(context, msg, u, head, topic="", thank=False):
         except Exception as e:
             log.warning("to owner: %s", e)
     now = int(time.time())
+    if not more:
+        db.say_add(u.id, "user", (msg.text or msg.caption or T.FILE_BELOW)[:brain.MAX_TEXT], passed=int(ok))
     if not ok:
         await msg.reply_text(T.ERROR_USER)
     elif not more and (thank or now - int(db.kv(f"thanks:{u.id}") or 0) > 120):
         db.kv(f"thanks:{u.id}", now)  # на кілька повідомлень поспіль дякуємо один раз
         await msg.reply_text(T.ASK_SENT, reply_markup=kb_bottom(u.id))
     return ok, more
+
+
+# ================== відповіді людям через Claude (brain.py) ==================
+
+_talks = {}  # повідомлення однієї людини обробляємо по черзі
+
+
+async def with_typing(bot, chat_id, work):
+    """Поки Claude думає, людина бачить «друкує…»."""
+    async def typing():
+        while True:
+            try:
+                await bot.send_chat_action(chat_id, ChatAction.TYPING)
+            except Exception:
+                pass
+            await asyncio.sleep(4)
+    t = asyncio.create_task(typing())
+    try:
+        return await work
+    finally:
+        t.cancel()
+
+
+async def pass_to_owner(bot, u, rid):
+    """Передає власниці збережене повідомлення людини. True, якщо дійшло (або вже було передано)."""
+    row = db.say_get(rid)
+    if not db.say_passed(rid):
+        return True
+    text, ok = T.ADMIN_QUESTION.format(who=who(u), uid=u.id, text=esc(row["text"]), before=before_text(u.id, rid)), False
+    for a in config.ADMIN_IDS:
+        try:
+            m = await bot.send_message(a, text, parse_mode=HTML, disable_web_page_preview=True, reply_markup=kb([[(T.BTN_ANSWER, "ans")]]))
+            db.kv(f"q:{m.message_id}", u.id)
+            ok = True
+        except Exception as e:
+            log.warning("pass: %s", e)
+    if ok:
+        db.log_ev(u.id, "question")
+    else:
+        with db.conn() as c:
+            c.execute("UPDATE dialog SET passed=0 WHERE id=?", (rid,))
+    return ok
+
+
+def for_ai(uid, msg):
+    """Чи може це повідомлення взяти Claude. Файли, телефони, картки, довге, понад ліміт і відповідь Ользі йдуть власниці."""
+    if not msg.text or len(msg.text) > brain.MAX_TEXT or brain.PRIVATE.search(msg.text):
+        return False
+    last = db.talk(uid, ("user", "agent", "owner"), n=1)
+    if last and last[0][0] == "owner":  # Ольга щойно відповіла: людина пише саме їй
+        return False
+    day = datetime.now(config.TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    return db.ai_count(uid, int(day.timestamp())) < T.AI_LIMIT_DAY
+
+
+async def talk(context, msg, u):
+    async with _talks.setdefault(u.id, asyncio.Lock()):
+        if not for_ai(u.id, msg):
+            ok, more = await to_owner(context, msg, u, T.ADMIN_MESSAGE)
+            if ok and not more:
+                db.log_ev(u.id, "message")
+            return
+        bot, before = context.bot, db.talk(u.id, ("user", "agent", "owner"))
+        try:
+            rid = db.say_add(u.id, "user", msg.text, ai=1)
+            db.log_ev(u.id, "ai_q")
+            text, keys, call = await with_typing(bot, msg.chat_id, brain.reply(msg.text, before))
+        except brain.BrainError as e:  # людина збою не бачить: повідомлення йде власниці
+            await brain_warn(bot, e)
+            await msg.reply_text(T.ASK_SENT if await pass_to_owner(bot, u, rid) else T.ERROR_USER, reply_markup=kb_bottom(u.id))
+            return
+        text = text or T.AI_UNSURE
+        if call:
+            done = await pass_to_owner(bot, u, rid)
+            text += "\n\n" + (T.AI_PASSED if done else T.ERROR_USER)
+        db.say_add(u.id, "agent", text)
+        rows = [[(T.PRODUCTS[k][0], f"prod:{k}")] for k in keys]
+        rows.append(([] if call else [(T.BTN_PASS, f"ai:pass:{rid}")]) + [(T.BTN_HOME, "home")])
+        await msg.reply_text(text, reply_markup=kb(rows), disable_web_page_preview=True)
+
+
+async def brain_warn(bot, e):
+    """Причину збою власниця отримує раз на день."""
+    day = datetime.now(config.TZ).strftime("%Y-%m-%d")
+    if db.kv(f"ai_warn:{e.kind}") != day:
+        db.kv(f"ai_warn:{e.kind}", day)
+        await notify_admins(bot, T.BRAIN_WARN.format(why=e))
+
+
+async def pass_button(bot, u, chat_id, rid):
+    row = db.say_get(rid)
+    if not row or row["user_id"] != u.id or row["role"] != "user":
+        text = T.AI_PASS_GONE
+    elif row["passed"]:
+        text = T.AI_PASS_ALREADY
+    else:
+        text = T.AI_PASSED if await pass_to_owner(bot, u, rid) else T.ERROR_USER
+    await bot.send_message(chat_id, text, reply_markup=kb_bottom(u.id))
+
+
+# ================== завдання власниці через Claude ==================
+
+async def do_task(bot, uid, text):
+    async with _talks.setdefault(uid, asyncio.Lock()):
+        before = db.talk(uid, ("task", "result"), n=6, hours=12)
+        await bot.send_message(uid, T.TASK_WAIT)
+        try:
+            d = await with_typing(bot, uid, brain.task(text, before))
+        except brain.BrainError as e:
+            await bot.send_message(uid, T.TASK_FAIL.format(why=e))
+            return
+        db.say_add(uid, "task", text)
+        rid = db.say_add(uid, "result", d["text"])
+        markup = kb([[(T.BTN_TASK_POST, f"ai:post:{rid}")]]) if d["kind"] == "post" else None
+        if posts.size(d["text"]) <= 4096:
+            await bot.send_message(uid, d["text"], parse_mode=HTML, reply_markup=markup, disable_web_page_preview=True)
+        else:
+            full = posts.plain(d["text"])
+            for i in range(0, len(full), 3500):
+                await bot.send_message(uid, full[i:i + 3500], disable_web_page_preview=True)
+        await bot.send_message(uid, (d["note"][:3000] + "\n\n" if d["note"] else "") + T.TASK_NOTE, parse_mode=HTML)
+
+
+async def post_button(bot, uid, rid):
+    row = db.say_get(rid)
+    if not row or row["user_id"] != uid or row["role"] != "result":
+        await bot.send_message(uid, T.P_OLD)
+        return
+    await posts.new_with_text(bot, uid, row["text"])
 
 
 # ================== підписка на канал (за бажанням) ==================
@@ -392,6 +532,12 @@ async def ask_start(chat_id, context, uid, topic=""):
                                    reply_markup=kb([[(T.BTN_CANCEL, "ask_cancel")]]))
 
 
+async def show_help(chat_id, context, uid):
+    """«Потрібна допомога»: далі людина просто пише, а відповідає talk(). Заодно оновлює нижнє меню."""
+    await context.bot.send_message(chat_id, T.HELP + (T.HELP_ADMIN if config.is_admin(uid) else ""), parse_mode=HTML,
+                                   reply_markup=kb_bottom(uid))
+
+
 async def show_admin(chat_id, context, edit_msg=None):
     total, week, src = db.stats()
     sources = "\n".join(f"• {esc(src_name(s))}: {n}" for s, n in src) or "• поки нікого"
@@ -451,6 +597,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_product(chat_id, context, data[5:], q.message)
     elif data.startswith("write:"):
         await ask_start(chat_id, context, uid, data[6:])
+    elif data.startswith("ai:pass:"):
+        await pass_button(context.bot, update.effective_user, chat_id, int(data[8:]))
+    elif config.is_admin(uid) and data.startswith("ai:post:"):
+        await post_button(context.bot, uid, int(data[8:]))
     elif data == "ask_cancel":
         state(uid, "")
         await context.bot.send_message(chat_id, T.ASK_CANCELLED, reply_markup=kb_bottom(uid))
@@ -517,6 +667,8 @@ async def answer(bot, msg, target, more=False):
             if not mid and not more:
                 await bot.send_message(chat, T.ANSWER_HEAD.format(owner=T.OWNER_ROD), parse_mode=HTML)
             await bot.copy_message(chat, msg.chat_id, msg.message_id, **k)
+        if not mid and not more:
+            db.say_add(chat, "owner", (msg.text or msg.caption or T.FILE_BELOW)[:brain.MAX_TEXT])
         if not more:
             await msg.reply_text(T.ADMIN_ANSWER_OK)
     except Exception as e:
@@ -547,8 +699,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_about(chat_id, context, uid)
         elif text == T.BTN_PRODUCTS:
             await show_products(chat_id, context, uid=uid)
-        elif text == T.BTN_ASK:
-            await ask_start(chat_id, context, uid)
+        elif text in (T.BTN_HELP, T.BTN_ASK_OLD):
+            await show_help(chat_id, context, uid)
         elif text == T.BTN_CABINET:
             await show_cabinet(chat_id, context, uid)
         elif text == T.BTN_CONTACTS:
@@ -565,6 +717,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     st = state(uid)
+    order = config.is_admin(uid) and st not in ("bc_wait", "bc_ready") and not st.startswith("ask") and bool(brain.TASK.match(text))
+    if order:  # явне завдання («напиши пост про…») не стає ні відповіддю покупчині, ні правкою поста
+        context.application.create_task(do_task(context.bot, uid, text), update=update)
+        return
 
     # Власниця поставила «+» або натиснула ➕ під питанням і пише відповідь
     if config.is_admin(uid):
@@ -612,13 +768,17 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if launch and await launch.on_message(context, msg, u):
         return
 
-    # 6) Усе інше від людей передаємо власниці, щоб жодне «Дякую, беру!» не загубилось
+    # 6) Інший текст власниці це завдання для Claude; людям відповідає Claude, а що не може, йде власниці (talk)
+    if config.is_admin(uid) and text:
+        context.application.create_task(do_task(context.bot, uid, text), update=update)
+        return
     if config.is_admin(uid):
         await msg.reply_text(T.UNKNOWN_ADMIN, reply_markup=kb_bottom(uid))
         return
-    ok, more = await to_owner(context, msg, u, T.ADMIN_MESSAGE)
-    if ok and not more:
-        db.log_ev(uid, "message")
+    if msg.text:  # окремо, щоб інші люди не чекали, поки Claude думає
+        context.application.create_task(talk(context, msg, u), update=update)
+    else:
+        await talk(context, msg, u)
 
 
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -681,6 +841,7 @@ def report_text(day=None):
     text = T.REPORT.format(
         date=(today - timedelta(days=1)).strftime("%d.%m"), active=len({e["user_id"] for e in evs if e["ev"] != "group_q"}), new=len(new),
         questions=sum(1 for e in evs if e["ev"] in ("question", "message", "group_q")),
+        ai=sum(1 for e in evs if e["ev"] == "ai_q"),
         sources="\n".join(f"• {esc(k)}: {v}" for k, v in src.most_common(8)) or T.REPORT_NONE,
         acts="\n".join(f"• {esc(k)}: {len(v)}" for k, v in top) or T.REPORT_NONE)
     if launch:
@@ -746,7 +907,7 @@ async def post_init(app: Application):
     # «Агента оновлено»: один раз на кожну нову версію з texts.VERSION
     if db.kv("version") != T.VERSION:
         db.kv("version", T.VERSION)
-        await notify_admins(app.bot, T.ADMIN_UPDATED.format(version=T.VERSION, notes="\n".join(f"• {n}" for n in T.NOTES)) + "\n\n" + backup.disk_line())
+        await notify_admins(app.bot, T.ADMIN_UPDATED.format(version=T.VERSION, notes="\n".join(f"• {n}" for n in T.NOTES)) + "\n\n" + backup.disk_line() + "\n" + await brain.check())
     elif backup.disk_ok() is False:
         await posts.tell_main(app.bot, T.DISK_BAD)
     await commands.refresh_lists(app.bot)
@@ -762,6 +923,7 @@ HANDLERS = {"start": start, "menu": menu_cmd, "zvyazok": contact_cmd,
 def main():
     if not config.BOT_TOKEN:
         raise SystemExit("Немає BOT_TOKEN. Додайте його в Railway → Variables.")
+    posts.on_task = do_task
     app = ApplicationBuilder().token(config.BOT_TOKEN).post_init(post_init).build()
     private = filters.ChatType.PRIVATE  # у групах агент мовчить, там тільки пости власниці
     # Переслане повідомлення, що починається з «/», це не команда, а звичайний пост
