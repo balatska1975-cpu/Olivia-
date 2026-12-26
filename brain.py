@@ -5,10 +5,12 @@ import asyncio
 import json
 import logging
 import re
+from datetime import datetime
 
 import httpx
 
 import config
+import db
 import posts
 import texts as T
 
@@ -133,20 +135,58 @@ def _obj(**props):
     return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
 
 
-async def reply(text, before):
-    """before: [(хто, текст), ...]. Повертає (відповідь або "" якщо їй не можна вірити, [ключі моделей], чи кликати власницю)."""
+PROMISE = re.compile(r"(?<!\w)переда(?:м|ю|ла|мо)(?!\w)", re.I)
+PROMISE_START = re.compile(r"\s*(?:(?:я|вже|зараз|тому|тож|тоді)\s+)*переда(?:м|ю|ла|мо)(?!\w)", re.I)
+
+
+async def _people(rules, data, before, extra):
+    """Спільне для особистих і групи. Повертає (відповідь або "" якщо їй не можна вірити, [ключі моделей], чи кликати власницю, усі поля)."""
     know = knowledge()
-    talk = [{"хто": T.BRAIN_WHO[r], "текст": t} for r, t in before]
-    d = await _ask(config.CLAUDE_PEOPLE, T.BRAIN_PEOPLE + "\n\n" + know, {"розмова раніше": talk, "нове повідомлення": text},
+    data = {"розмова раніше": [{"хто": T.BRAIN_WHO[r], "текст": t} for r, t in before], **data}
+    d = await _ask(config.CLAUDE_PEOPLE, rules + "\n\n" + know, data,
                    _obj(reply={"type": "string"}, models={"type": "array", "items": {"type": "string", "enum": list(T.PRODUCTS)}},
-                        to_owner={"type": "boolean"}), 3000, "low", 25)
+                        to_owner={"type": "boolean"}, **{k: {"type": "boolean"} for k in extra}), 3000, "low", 25)
     answer = posts.no_dash(str(d.get("reply") or "")).strip()[:3500]
     keys = list(dict.fromkeys(k for k in d.get("models") or [] if k in T.PRODUCTS))[:3]
-    wrong = odd(answer, " ".join([posts.esc(know), posts.esc(text)] + [posts.esc(t) for _, t in before]))
+    wrong = odd(answer, " ".join([posts.esc(know)] + [posts.esc(v) for v in data.values() if isinstance(v, str)] + [posts.esc(t) for _, t in before]))
     if wrong or not answer:
         log.warning("claude: зайве у відповіді: %s", wrong)
-        return "", keys, True
-    return answer, keys, bool(d.get("to_owner"))
+        return "", keys, True, d
+    # Пообіцяла передати: отже, справді передаємо
+    return answer, keys, bool(d.get("to_owner")) or bool(PROMISE.search(answer)), d
+
+
+async def reply(text, before):
+    """before: [(хто, текст), ...]"""
+    return (await _people(T.BRAIN_PEOPLE, {"нове повідомлення": text}, before, ()))[:3]
+
+
+async def reply_group(text, before, post="", quoted=""):
+    """Те саме для групи. post: пост магазину, під яким питають; quoted: повідомлення агента, на яке відповідають."""
+    data = {"пост магазину, під яким пишуть": post, "повідомлення, на яке відповідає людина": quoted, "нове повідомлення": text}
+    return await _people(T.BRAIN_PEOPLE + "\n\n" + T.BRAIN_GROUP, {k: v for k, v in data.items() if v}, before, ("answer", "order"))
+
+
+def with_passed(answer, full, short):
+    """Додає «передала Ользі» рівно один раз, навіть якщо Claude уже сказав про це сам."""
+    rest = " ".join(x for x in re.split(r"(?<=[.!?❤✨🫶])[ \t]+", answer) if not PROMISE_START.match(x)).strip()
+    if not rest:
+        return full
+    return rest + "\n\n" + (short if PROMISE.search(rest) else full)
+
+
+async def warn(bot, e):
+    """Причину збою власниця отримує раз на день."""
+    day = datetime.now(config.TZ).strftime("%Y-%m-%d")
+    if db.kv(f"ai_warn:{e.kind}") != day:
+        db.kv(f"ai_warn:{e.kind}", day)
+        await posts.tell_owners(bot, T.BRAIN_WARN.format(why=e))
+
+
+def left_today(uid):
+    """Чи лишився в людини денний ліміт (особисті й група разом)."""
+    day = datetime.now(config.TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    return db.ai_count(uid, int(day.timestamp())) < T.AI_LIMIT_DAY
 
 
 # ================== завдання власниці ==================
