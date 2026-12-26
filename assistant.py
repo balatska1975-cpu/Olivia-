@@ -68,8 +68,8 @@ async def on_connection(update, context):
 
 
 async def cmd(update, context):
-    arg = (context.args[0] if context.args else "").lower()
-    await switch(context.bot, update.effective_user.id, {"on": "on", "off": "off"}.get(arg, ""))
+    arg = (context.args[0] if context.args else "").lower().strip(" .,!?«»\"'")  # «on.» теж вмикає
+    await switch(context.bot, update.effective_user.id, {"on": "on", "off": "off", "вкл": "on", "увімкни": "on", "викл": "off", "вимкни": "off"}.get(arg, ""))
 
 
 async def switch(bot, uid, act):

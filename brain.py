@@ -115,7 +115,8 @@ def _flat(text):
 
 def knowledge():
     models = "\n\n".join(f"[{key}] {name}\n{_flat(text)}" for key, (name, text) in T.PRODUCTS.items())
-    return T.BRAIN_KNOWS.format(about=_flat(T.ABOUT), models=models, contacts=_flat(T.CONTACTS),
+    sold = [name for name in T.SOLD.values()] + [f"{T.PRODUCTS[k][0]}: розмір {x}" for k, x in T.SOLD_SIZES.items() if k in T.PRODUCTS]
+    return T.BRAIN_KNOWS.format(sold="\n".join(sold) or "нічого", about=_flat(T.ABOUT), models=models, contacts=_flat(T.CONTACTS),
                                 gift=T.BRAIN_GIFT if T.GIFT_FILE else T.BRAIN_NO_GIFT)
 
 
