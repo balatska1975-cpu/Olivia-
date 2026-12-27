@@ -1,0 +1,486 @@
+"""Відповіді в Direct Instagram через Zernio (API v2). Думає Claude (brain.py), ключ той самий: ZERNIO_API_KEY.
+Агент сам питає Zernio, що нового, кожні EVERY секунд: окрема адреса для вхідних повідомлень не потрібна.
+Правила: лише нові повідомлення після ввімкнення; якщо власниця відповіла в Instagram сама, мовчимо T.DM_QUIET годин;
+замовлення, файли, телефони й невідоме йдуть власниці з кнопкою ➕, її відповідь повертається людині в Direct.
+Instagram дозволяє агентові писати 24 години після останнього повідомлення людини, власниці особисто 7 днів."""
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import time
+from datetime import datetime, timezone
+
+import httpx
+from telegram.error import BadRequest, TelegramError
+
+import brain
+import config
+import db
+import instagram
+import posts
+import texts as T
+
+log = logging.getLogger("agent.direct")
+esc = posts.esc
+API = "https://api.zernio.com/v2"
+EVERY = 15            # секунд між перевірками: Zernio дозволяє 60 запитів на хвилину на все разом
+MAX = 1000            # знаків в одному повідомленні Instagram
+LATE = 12 * 3600      # давніше повідомлення (агент не працював) сам не відповідає, передає власниці
+AUTO = 8              # відповідь за стільки секунд після людини це автовідповідь Instagram, а не власниця
+TRIES = 8
+DAY = 86400
+WHO = {"d_user": "user", "d_agent": "agent", "d_owner": "owner"}
+_tries, _wait = {}, [0.0]
+
+
+class DMError(Exception):
+    """Текст уже зрозумілий власниці. hard=True: саме не мине, треба щось зробити."""
+
+    def __init__(self, text, hard=False):
+        super().__init__(text)
+        self.hard = hard
+
+
+# ================== Zernio ==================
+
+def _why(code, d):
+    e = d.get("error") if isinstance(d.get("error"), dict) else d
+    name, text = str(e.get("code") or ""), instagram._safe(e.get("message") or d.get("error"))
+    log.warning("direct: %s %s %s", code, name, text[:200])
+    if code == 401:
+        return DMError(T.IG_BAD_KEY, True)
+    if code == 402:
+        return DMError(T.IG_WHY_PLAN, True)
+    if code == 412 or name in ("account_read_only", "account_scope_missing"):
+        return DMError(T.DM_WHY_ACCOUNT, True)
+    if code == 403:
+        return DMError(T.DM_WHY_ACCESS, True)
+    if code == 429:
+        return DMError(T.IG_WHY_BUSY)
+    if code >= 500:
+        return DMError(T.IG_WHY_ZERNIO)
+    if re.search(r"window|24.?hour|outside", f"{name} {text}", re.I):
+        return DMError(T.DM_WHY_WINDOW)
+    return DMError(T.IG_WHY_OTHER.format(err=esc(text[:150])) if text else T.IG_WHY_UNKNOWN)
+
+
+async def call(method, path, body=None, params=None, key=""):
+    """Відповідь Zernio або DMError. Повтор із тим самим key другого повідомлення не надсилає."""
+    try:
+        code, d = await instagram.call(method, path, body, params, key, timeout=30, base=API)
+    except instagram.IGError as e:
+        raise DMError(str(e), True)
+    except httpx.HTTPError as e:
+        log.warning("direct %s: %s", path.split("/")[1], type(e).__name__)
+        raise DMError(T.IG_WHY_ZERNIO)
+    if code >= 400:
+        if code == 429:
+            _wait[0] = time.time() + 60
+        raise _why(code, d)
+    return d
+
+
+async def account_id():
+    try:
+        a = await instagram.account()
+    except instagram.IGError as e:
+        raise DMError(str(e), True)
+    return str(a.get("_id") or a.get("id") or "")
+
+
+async def access():
+    """Чи пускає ключ до повідомлень. Запам'ятовує акаунт."""
+    acc = await account_id()
+    await call("GET", "/conversations", params={"accountId": acc, "limit": 1})
+    db.kv("dm_acc", acc)
+
+
+async def check():
+    """Рядок у «Агента оновлено»."""
+    if not config.ZERNIO_API_KEY:
+        return ""
+    try:
+        await access()
+        return T.DM_CHECK_OK
+    except DMError as e:
+        return T.DM_CHECK_BAD.format(why=e)
+
+
+async def read(conv, limit=30):
+    """Останні повідомлення розмови, від старіших до новіших."""
+    d = await call("GET", f"/conversations/{conv}/messages", params={"accountId": db.kv("dm_acc"), "sort": "sent-desc", "limit": limit})
+    out = [m for m in d.get("data") or [] if m.get("id") and not m.get("isDeleted")]
+    return sorted(reversed(out), key=at)  # в одну секунду: порядок Zernio
+
+
+async def send(conv, text, key, human=False):
+    body = {"conversationId": conv, "message": text}
+    if human:  # лише для відповіді, яку власниця написала сама
+        body.update(messagingType="MESSAGE_TAG", messageTag="HUMAN_AGENT")
+    for i in range(2):
+        try:
+            d = await call("POST", "/messages", body, key=key)
+            break
+        except DMError as e:
+            if i or e.hard or str(e) != T.IG_WHY_ZERNIO:
+                raise
+            await asyncio.sleep(2)
+    return [str(x) for x in d.get("messageIds") or [d.get("messageId")] if x]
+
+
+# ================== стан розмови ==================
+
+def at(m):
+    return instagram._ts(m.get("sentAt") or m.get("createdAt"))
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def uid_of(conv):
+    """Число для таблиць розмов і подій. Від'ємне й велике: з людьми й групами Telegram не збігається."""
+    return -int(hashlib.sha1(conv.encode()).hexdigest()[:15], 16) - 10 ** 15
+
+
+def num(key):
+    return int(db.kv(key) or 0)
+
+
+def load(key):
+    return json.loads(db.kv(key) or "[]")
+
+
+def remember(key, ids, n=100):
+    db.kv(key, json.dumps((load(key) + [i for i in ids if i not in load(key)])[-n:]))
+
+
+def is_on():
+    return db.kv("dm_on") == "1"
+
+
+def _same(text):
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def roles(conv, msgs):
+    """Хто написав кожне повідомлення: user, agent, owner (сама в Instagram), via (власниця через агента), auto (автовідповідь)."""
+    uid, sent, via = uid_of(conv), set(load(f"dm_sent:{conv}")), set(load(f"dm_via_ids:{conv}"))
+    texts = {_same(t) for _, t in db.talk(uid, ("d_agent",), n=30, hours=72)}  # якщо номер повідомлення не дійшов до нас
+    out, last_in = [], 0
+    for m in msgs:
+        if m.get("direction") == "incoming":
+            last_in = at(m)
+            out.append("user")
+        elif m["id"] in via:
+            out.append("via")
+        elif m["id"] in sent or _same(m.get("message")) in texts:
+            out.append("agent")
+        else:
+            out.append("auto" if last_in and at(m) - last_in <= AUTO else "owner")
+    return out
+
+
+def own_time(msgs, who):
+    return max([at(m) for m, w in zip(msgs, who) if w == "owner"], default=0)
+
+
+# ================== увімкнення ==================
+
+async def cmd(update, context):
+    arg = (context.args[0] if context.args else "").lower().strip(" .,!?«»\"'")
+    await switch(context.bot, update.effective_user.id, {"on": "on", "off": "off", "вкл": "on", "увімкни": "on", "викл": "off", "вимкни": "off"}.get(arg, ""))
+
+
+async def switch(bot, uid, act):
+    if act == "on" and not is_on():
+        try:
+            await access()
+        except DMError as e:
+            return await posts.say(bot, uid, T.DM_CANT_ON.format(why=e), posts.kb([[(T.BTN_BIZ_ON, "dm:on")]]))
+        now = int(time.time())
+        db.kv("dm_from", now)  # старі розмови не чіпаємо
+        db.kv("dm_since", iso(now - 60))
+        db.kv("dm_bad", "")
+        db.kv("dm_on", "1")
+    elif act == "off":
+        db.kv("dm_on", "")
+    await posts.say(bot, uid, T.DM_IS_ON if is_on() else T.DM_IS_OFF,
+                    posts.kb([[(T.BTN_BIZ_OFF, "dm:off") if is_on() else (T.BTN_BIZ_ON, "dm:on")]]))
+
+
+# ================== перевірка нового ==================
+
+async def job(context):
+    if not is_on() or time.time() < _wait[0]:
+        return
+    try:
+        done = await poll(context.bot)
+        db.kv("dm_bad", "")
+    except DMError as e:
+        return await trouble(context.bot, e)
+    if done:
+        db.kv("dm_since", done)
+
+
+async def poll(bot):
+    """Повертає, з якого моменту питати наступного разу. Порожньо: щось не доробили, ту саму частину перечитаємо."""
+    base = {"accountId": db.kv("dm_acc"), "updatedSince": db.kv("dm_since"), "limit": 50}
+    found, cursor, after = {}, "", ""
+    for _ in range(10):
+        d = await call("GET", "/conversations", params={**base, **({"cursor": cursor} if cursor else {})})
+        for c in d.get("data") or []:
+            if c.get("id"):
+                found[c["id"]] = c
+        cursor = (d.get("pagination") or {}).get("nextCursor") or ""
+        after = (d.get("sync") or {}).get("nextUpdatedSince") or after
+        if not cursor:
+            break
+    if (d.get("meta") or {}).get("accountsFailed"):
+        after = ""
+    limit = asyncio.Semaphore(4)
+
+    async def one(c):
+        async with limit:
+            return await safe(bot, c)
+    ok = await asyncio.gather(*(one(c) for c in found.values()), return_exceptions=True)
+    for e in ok:
+        if isinstance(e, BaseException):
+            raise e
+    return after if all(ok) else ""
+
+
+async def safe(bot, c):
+    """Одна розмова не зупиняє інших. Після TRIES невдач власниця отримує повідомлення, і йдемо далі."""
+    conv, mark = c["id"], str(c.get("updatedAt") or "")
+    if mark and db.kv(f"dm_upd:{conv}") == mark:  # Zernio повторює останню хвилину
+        return True
+    try:
+        await handle(bot, c)
+    except DMError as e:
+        if e.hard or time.time() < _wait[0]:
+            raise
+        if not await _again(bot, c, e):
+            return False
+    except Exception as e:
+        log.exception("direct")
+        if not await _again(bot, c, DMError(esc(type(e).__name__))):
+            return False
+    _tries.pop(conv, None)
+    if mark:
+        db.kv(f"dm_upd:{conv}", mark)
+    return True
+
+
+async def _again(bot, c, e):
+    n = _tries[c["id"]] = _tries.get(c["id"], 0) + 1
+    if n < TRIES:
+        return False
+    await posts.tell_owners(bot, T.DM_LOST.format(who=person(c), why=e))
+    return True
+
+
+async def trouble(bot, e):
+    """Direct недоступний. Про серйозне пишемо одразу, про тимчасове після 20 хвилин, раз на день."""
+    now, day = int(time.time()), datetime.now(config.TZ).strftime("%Y-%m-%d")
+    if not num("dm_bad"):
+        db.kv("dm_bad", now)
+    if db.kv("dm_warn") != day and (e.hard or now - num("dm_bad") > 1200):
+        db.kv("dm_warn", day)
+        await posts.tell_owners(bot, T.DM_TROUBLE.format(why=e))
+
+
+# ================== розмова ==================
+
+def file_of(m):
+    kinds = [str((a or {}).get("type") or "") for a in m.get("attachments") or []]
+    return T.DM_FILES.get(kinds[0].lower(), T.DM_FILE) if kinds else ""
+
+
+def line(m):
+    """Повідомлення словами: для власниці, копії й Claude."""
+    note = T.DM_MENTION if m.get("isStoryMention") else T.DM_STORY if m.get("storyReply") else file_of(m)
+    return " ".join(x for x in (f"({note})" if note else "", (m.get("message") or "").strip()) if x)
+
+
+async def handle(bot, c):
+    conv = c["id"]
+    uid, start, seen = uid_of(conv), num("dm_from"), set(load(f"dm_seen:{conv}"))
+    msgs = await read(conv)
+    who = roles(conv, msgs)
+    fresh = [(m, w) for m, w in zip(msgs, who) if at(m) >= start and m["id"] not in seen]
+    new = [m for m, w in fresh if w == "user"]
+    if new:
+        db.kv(f"dm_in:{conv}", max(num(f"dm_in:{conv}"), at(new[-1])))
+    known = bool(db.talk(uid, ("d_agent",), n=1, hours=DAY // 3600 * 7))
+    for m, w in fresh:  # що власниця написала сама, видно в копії розмови
+        if w == "owner" and known and m.get("message"):
+            db.say_add(uid, "d_owner", m["message"][:brain.MAX_TEXT])
+    if new:
+        await talk(bot, c, uid, msgs, who, new)
+    remember(f"dm_seen:{conv}", [m["id"] for m, _ in fresh])
+
+
+async def talk(bot, c, uid, msgs, who, new):
+    conv, now, own, via = c["id"], time.time(), own_time(msgs, who), num(f"dm_via:{c['id']}")
+    if own >= at(new[-1]) or (now - own < T.DM_QUIET * 3600 and own >= via):
+        return  # власниця веде цю розмову в Instagram сама
+    words = "\n".join(x for x in map(line, new) if x)
+    text = "\n".join((m.get("message") or "").strip() for m in new).strip()
+    if not words:  # реакція або те, чого Instagram не показує
+        return
+    key = "dm-" + hashlib.sha1(new[-1]["id"].encode()).hexdigest()
+    if now - via < T.DM_QUIET * 3600 or now - at(new[-1]) > LATE or all(m.get("isStoryMention") for m in new):
+        await tell(bot, c, words, need=True)  # відповідь Ользі, давнє або згадка в сторіс: людині нічого не пишемо
+        db.say_add(uid, "d_user", words[:brain.MAX_TEXT])
+        return await copy(bot, c, uid)
+    answer, keys, need, ai = "", [], True, False
+    if text and not any(file_of(m) for m in new) and len(words) <= brain.MAX_TEXT and not brain.PRIVATE.search(words) and brain.left_today(uid):
+        first = msgs.index(new[0])
+        before = [({"via": "owner", "auto": "agent"}.get(w, w), line(m)) for m, w in zip(msgs[:first], who[:first]) if now - at(m) < DAY and line(m)][-8:]
+        try:
+            answer, keys, need, d = await brain.reply_direct(words, before)
+            ai = True
+            if not d.get("answer") and not d.get("to_owner"):
+                db.say_add(uid, "d_skip", "", ai=1)  # особисте чи реклама: мовчимо, текст не зберігаємо
+                return
+            answer = answer or T.BIZ_UNSURE
+        except brain.BrainError as e:  # людина збою не бачить: повідомлення йде власниці
+            await brain.warn(bot, e)
+    last = await read(conv, 10)
+    if own_time(last, roles(conv, last)) >= at(new[-1]):  # поки Claude думав, власниця відповіла сама
+        return
+    if need:
+        await tell(bot, c, words, need=True)
+        quick = not answer and now - num(f"dm_said:{conv}") < 600  # кілька фото поспіль: кажемо один раз
+        answer = "" if quick else brain.with_passed(answer, T.BIZ_PASSED, T.BIZ_PASSED_SHORT) if answer else T.BIZ_PASSED
+        db.kv(f"dm_said:{conv}", int(now))
+    db.say_add(uid, "d_user", words[:brain.MAX_TEXT], ai=int(ai))
+    if ai:
+        db.log_ev(uid, "ai_q", "dm")
+    if answer:
+        if not db.talk(uid, ("d_agent",), n=1, hours=24 * 7):
+            answer = T.BIZ_HELLO + "\n\n" + answer
+        old = " ".join(m.get("message") or "" for m in msgs)
+        answer = fit(answer, links(bot, keys, old))
+        rid = db.say_add(uid, "d_agent", answer)  # до відправки: навіть без номера впізнаємо своє повідомлення
+        try:
+            remember(f"dm_sent:{conv}", await send(conv, answer, key))
+        except DMError as e:
+            with db.conn() as x:
+                x.execute("DELETE FROM dialog WHERE id=?", (rid,))
+            await tell(bot, c, words, need=True, why=e)
+    await copy(bot, c, uid)
+
+
+def links(bot, keys, old):
+    """Посилання на моделі з фото й розмірами. Те, що вже давали в цій розмові, не повторюємо."""
+    out = [(T.PRODUCTS[k][0], f"https://t.me/{bot.username}?start={k}") for k in keys]
+    return [T.DM_LINK.format(name=n, url=u) for n, u in out if not re.search(re.escape(u) + r"(?!\w)", old)]
+
+
+def cut(text, n):
+    """Обрізає по реченню або слову."""
+    if len(text) <= n:
+        return text
+    part = text[:n]
+    p = max(part.rfind(x) for x in (". ", "! ", "? ", "\n"))
+    return part[:p + 1].strip() if p > n // 2 else part.rsplit(" ", 1)[0]
+
+
+def fit(text, rows):
+    while rows and len("\n".join(rows)) > MAX // 2:
+        rows = rows[:-1]
+    tail = "\n\n" + "\n".join(rows) if rows else ""
+    return cut(text, MAX - len(tail)) + tail
+
+
+# ================== власниці ==================
+
+def person(c):
+    nick = str(c.get("participantUsername") or "").lstrip("@")
+    name = esc(c.get("participantName") or nick or T.DM_NOBODY)
+    return f"<a href=\"https://www.instagram.com/{esc(nick)}\">{name}</a> (@{esc(nick)})" if nick else f"<b>{name}</b>"
+
+
+async def tell(bot, c, words, need=False, why=None):
+    """Питання власниці з кнопкою ➕. need: якщо не дійшло нікому, спробуємо все спочатку."""
+    name = str(c.get("participantName") or c.get("participantUsername") or T.DM_NOBODY)
+    text, ok = T.DM_QUESTION.format(who=person(c), text=esc(words[:3000])) + (T.DM_NOT_SENT.format(why=why) if why else ""), False
+    mark = hashlib.sha1((words + str(why or "")).encode()).hexdigest()
+    old = json.loads(db.kv(f"dm_told:{c['id']}") or '["", 0]')
+    if old[0] == mark and time.time() - old[1] < 300:  # повтор після збою: друге таке саме не шлемо
+        return True
+    for a in config.ADMIN_IDS:
+        try:
+            m = await posts.say(bot, a, text, posts.kb([[(T.BTN_ANSWER, "ans")]]))
+            db.kv(f"q:{m.message_id}", f"d|{c['id']}|{name}")
+            ok = True
+        except TelegramError as e:
+            log.warning("direct to owner: %s", e)
+    if ok:
+        db.kv(f"dm_told:{c['id']}", json.dumps([mark, int(time.time())]))
+        db.log_ev(uid_of(c["id"]), "dm_q", "dm")
+    elif need:
+        raise RuntimeError("owner unreachable")
+    return ok
+
+
+async def owner_answer(bot, msg, target):
+    """Власниця відповіла в Telegram: її слова йдуть людині в Direct."""
+    _, conv, _ = target.split("|", 2)
+    if not msg.text:
+        return await posts.say(bot, msg.chat_id, T.DM_ONLY_TEXT)
+    gone = time.time() - num(f"dm_in:{conv}")
+    if gone > 7 * DAY:
+        return await posts.say(bot, msg.chat_id, T.DM_WEEK)
+    text = msg.text if time.time() - num(f"dm_via:{conv}") < T.DM_QUIET * 3600 else T.DM_FROM_OWNER.format(text=msg.text)
+    parts = []
+    while text:
+        part = cut(text, MAX)
+        parts.append(part)
+        text = text[len(part):].strip()
+    for i, part in enumerate(parts):
+        try:
+            ids = await send(conv, part, f"dm-own-{msg.chat_id}-{msg.message_id}-{i}", human=gone > DAY - 300)
+        except DMError as e:
+            return await posts.say(bot, msg.chat_id, (T.DM_ANSWER_PART if i else T.DM_ANSWER_FAIL).format(why=e))
+        remember(f"dm_via_ids:{conv}", ids)
+        db.kv(f"dm_via:{conv}", int(time.time()))
+        db.say_add(uid_of(conv), "d_owner", part)
+    await posts.say(bot, msg.chat_id, T.DM_ANSWER_OK)
+
+
+async def copy(bot, c, uid):
+    """Одна розмова за день = одне повідомлення без звуку, яке доповнюється."""
+    today = datetime.now(config.TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    with db.conn() as x:
+        rows = [tuple(r) for r in x.execute("SELECT role, text FROM dialog WHERE user_id=? AND at>=? AND role IN ('d_user','d_agent','d_owner') ORDER BY id",
+                                            (uid, int(today.timestamp()))).fetchall()]
+    lines, size = [], 0
+    for role, text in reversed(rows):
+        size += len(text[:700]) + 12
+        if size > 3500:
+            lines.append("…")
+            break
+        lines.append(f"<b>{T.DM_WHO[role]}:</b> {esc(text[:700])}")
+    text = T.DM_COPY.format(who=person(c), date=f"{today:%d.%m}", rows="\n\n".join(reversed(lines)))
+    for a in config.ADMIN_IDS[:1]:
+        old = json.loads(db.kv(f"dm_copy:{c['id']}") or "{}")
+        try:
+            if old.get("day") == f"{today:%Y-%m-%d}":
+                try:
+                    await bot.edit_message_text(text, chat_id=a, message_id=old["mid"], parse_mode=posts.HTML, disable_web_page_preview=True)
+                    return
+                except BadRequest as e:
+                    if "not modified" in str(e).lower():
+                        return
+            m = await bot.send_message(a, text, parse_mode=posts.HTML, disable_web_page_preview=True, disable_notification=True)
+            db.kv(f"dm_copy:{c['id']}", json.dumps({"day": f"{today:%Y-%m-%d}", "mid": m.message_id}))
+        except TelegramError as e:
+            log.warning("direct copy: %s", e)
+
+
+def add_handlers(app):
+    app.job_queue.run_repeating(job, interval=EVERY, first=30, job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 60})
