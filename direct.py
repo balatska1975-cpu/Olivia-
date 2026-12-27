@@ -32,6 +32,7 @@ AUTO = 8              # відповідь за стільки секунд пі
 TRIES = 8
 DAY = 86400
 WHO = {"d_user": "user", "d_agent": "agent", "d_owner": "owner"}
+PHOTO = re.compile(r"(?<!\w)(?:фото\w*|фотк\w*|світлин\w*)(?!\w)", re.I)
 _tries, _wait = {}, [0.0]
 
 
@@ -374,7 +375,7 @@ async def talk(bot, c, uid, msgs, who, new):
         rid = db.say_add(uid, "d_agent", answer)  # до відправки: навіть без номера впізнаємо своє повідомлення
         try:
             remember(f"dm_sent:{conv}", await send(conv, answer, key))
-            if d.get("photo") and keys:
+            if keys and (d.get("photo") or (PHOTO.search(text) and "?" not in answer)):
                 await photos(bot, c, uid, words, keys, key)
         except DMError as e:
             with db.conn() as x:
