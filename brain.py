@@ -171,9 +171,14 @@ async def reply_group(text, before, post="", quoted=""):
 HELLO = re.compile(r"\s*(?:добрий (?:день|вечір|ранок)|доброго (?:дня|ранку|вечора)|вітаю|привіт)[^\w]*", re.I)
 
 
-async def reply_business(text, before):
+async def reply_direct(text, before):
+    """Direct в Instagram: ті самі поля, що й в особистих."""
+    return await reply_business(text, before, T.BRAIN_DIRECT)
+
+
+async def reply_business(text, before, rules=""):
     """Особисті повідомлення власниці: відповідь іде з її акаунта. Вітається агент сам, тому привітання Claude прибираємо."""
-    answer, keys, call, d = await _people(T.BRAIN_PEOPLE + "\n\n" + T.BRAIN_BUSINESS, {"нове повідомлення": text}, before, ("answer",))
+    answer, keys, call, d = await _people(T.BRAIN_PEOPLE + "\n\n" + (rules or T.BRAIN_BUSINESS), {"нове повідомлення": text}, before, ("answer",))
     cut = HELLO.sub("", answer, count=1) if HELLO.match(answer) else answer
     return (cut[:1].upper() + cut[1:] if cut else answer), keys, call, d
 

@@ -190,7 +190,7 @@ async def reachable(files=()):
 
 # ================== Zernio ==================
 
-async def call(method, path, body=None, params=None, key="", timeout=40):
+async def call(method, path, body=None, params=None, key="", timeout=40, base=""):
     """(код, відповідь). Ключ тільки в заголовку: ні в адресу, ні в журнал він не потрапляє."""
     if not config.ZERNIO_API_KEY:
         raise IGError(T.IG_NO_KEY)
@@ -198,7 +198,7 @@ async def call(method, path, body=None, params=None, key="", timeout=40):
     if key:
         head["Idempotency-Key"] = key
     async with httpx.AsyncClient(timeout=timeout) as c:
-        r = await c.request(method, API + path, headers=head, json=body, params=params)
+        r = await c.request(method, (base or API) + path, headers=head, json=body, params=params)
     try:
         d = r.json()
     except ValueError:
