@@ -141,6 +141,8 @@ async def respond(bot, msg, owner):
                 return
             db.say_add(chat, "b_user", words, ai=1)
             db.log_ev(chat, "ai_q", "biz")
+            if brain.liked(d):  # сердечко від вашого імені Telegram не дозволяє: просто мовчимо
+                return
         else:
             db.say_add(chat, "b_user", (f"({file}) " if file else "") + words[:brain.MAX_TEXT])
         if quiet(chat):  # поки Claude думав, власниця відповіла сама
