@@ -34,6 +34,7 @@ TRIES = 8
 DAY = 86400
 WHO = {"d_user": "user", "d_agent": "agent", "d_owner": "owner"}
 PHOTO = re.compile(r"(?<!\w)(?:фото\w*|фотк\w*|світлин\w*)(?!\w)", re.I)
+LAUGH, SAD = re.compile("[😂🤣😮😯😲😆😄😁😹]"), re.compile("[😢😭😡🤬👎🤮😠💔]")
 _tries, _wait = {}, [0.0]
 
 
@@ -354,6 +355,10 @@ async def talk(bot, c, uid, msgs, who, new):
     if not words:  # реакція або те, чого Instagram не показує
         return
     key = "dm-" + hashlib.sha1(new[-1]["id"].encode()).hexdigest()
+    if all(m.get("storyReply") and not file_of(m) for m in new) and text and not re.search(r"\w", text):
+        if now - via >= T.DM_QUIET * 3600 and now - at(new[-1]) <= LATE:
+            await story(bot, c, uid, words, text, new[-1]["id"], key)
+        return
     if now - via < T.DM_QUIET * 3600 or now - at(new[-1]) > LATE or all(m.get("isStoryMention") for m in new):
         await tell(bot, c, words, need=True)  # відповідь Ользі, давнє або згадка в сторіс: людині нічого не пишемо
         db.say_add(uid, "d_user", words[:brain.MAX_TEXT])
@@ -404,6 +409,37 @@ async def talk(bot, c, uid, msgs, who, new):
             with db.conn() as x:
                 x.execute("DELETE FROM dialog WHERE id=?", (rid,))
             await tell(bot, c, words, need=True, why=e)
+    await copy(bot, c, uid)
+
+
+async def story(bot, c, uid, words, text, mid, key):
+    """Реакція на сторіс самими смайликами: тепла фраза раз на добу, інакше лише ❤. На сумне й сердите: ❤ або тиша."""
+    conv, now = c["id"], int(time.time())
+    last = json.loads(db.kv(f"dm_st:{conv}") or '[0, ""]')
+    db.say_add(uid, "d_user", words)
+    if SAD.search(text) or now - last[0] < DAY:
+        if not re.search("[😡🤬👎🤮😠]", text) and await like(conv, mid):
+            db.say_add(uid, "d_agent", T.DM_LIKED)
+        return await copy(bot, c, uid)
+    evening = not 5 <= datetime.now(config.TZ).hour < 18
+    kind = "laugh" if LAUGH.search(text) else "evening" if evening else "day"
+    said = {"laugh": T.STORY_LAUGH, "evening": T.STORY_EVENING + T.STORY_WARM, "day": T.STORY_DAY + T.STORY_WARM}[kind]
+    n = num(f"dm_st_n:{kind}")
+    phrase = said[n % len(said)]
+    if phrase == last[1]:
+        n += 1
+        phrase = said[n % len(said)]
+    rid = db.say_add(uid, "d_agent", phrase)
+    try:
+        remember(f"dm_sent:{conv}", await send(conv, phrase, key))
+    except DMError as e:  # подяка не варта тривоги: власниці про неї не пишемо
+        log.warning("story: %s", e)
+        with db.conn() as x:
+            x.execute("DELETE FROM dialog WHERE id=?", (rid,))
+        return
+    db.kv(f"dm_st_n:{kind}", n + 1)
+    db.kv(f"dm_st:{conv}", json.dumps([now, phrase]))
+    db.log_ev(uid, "story", "dm")
     await copy(bot, c, uid)
 
 
