@@ -154,7 +154,7 @@ async def respond(bot, msg, owner):
                 return await copy(bot, owner, msg)
             db.kv(key, now)
             text = brain.hold(text, d)
-        if not db.talk(chat, ("b_agent", "b_owner"), n=1):
+        if brain.HELLO.match(words) or not db.talk(chat, ("b_agent", "b_owner"), n=1):
             text = brain.hello(text)
         if await answer(bot, msg, owner, text, keys):
             db.say_add(chat, "b_agent", text)

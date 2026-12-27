@@ -168,7 +168,7 @@ async def reply_group(text, before, post="", quoted=""):
     return await _people(T.BRAIN_PEOPLE + "\n\n" + T.BRAIN_GROUP, {k: v for k, v in data.items() if v}, before, ("answer", "order"))
 
 
-HELLO = re.compile(r"\s*(?:добрий (?:день|вечір|ранок)|доброго (?:дня|ранку|вечора)|вітаю|привіт)[^\w]*", re.I)
+HELLO = re.compile(r"\s*(?:добрий (?:день|вечір|ранок)|доброго (?:дня|ранку|вечора)|вітаю|привіт|здрастуйте|добридень)(?!\w)[^\w]*", re.I)
 
 
 # Слова, яких у живій відповіді бути не має: обіцянку «уточню» програма додає сама, про себе говорить лише LIVE_BOT

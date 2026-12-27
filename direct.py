@@ -368,7 +368,7 @@ async def talk(bot, c, uid, msgs, who, new):
     if ai:
         db.log_ev(uid, "ai_q", "dm")
     if answer:
-        if not any(w in ("agent", "owner", "via") and now - at(m) < DAY for m, w in zip(msgs, who)):
+        if brain.HELLO.match(text) or not any(w in ("agent", "owner", "via") and now - at(m) < DAY for m, w in zip(msgs, who)):
             answer = brain.hello(answer)
         answer = cut(answer, MAX)
         rid = db.say_add(uid, "d_agent", answer)  # до відправки: навіть без номера впізнаємо своє повідомлення
