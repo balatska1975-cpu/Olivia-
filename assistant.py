@@ -127,21 +127,20 @@ async def respond(bot, msg, owner):
         words = msg.text or msg.caption or ""
         if not msg.text and not file:
             return  # стікер, реакція тощо
-        text, keys, call = "", [], True
+        text, keys, call, d = "", [], True, {}
         if msg.text and len(words) <= brain.MAX_TEXT and not brain.PRIVATE.search(words) and brain.left_today(chat):
             before = [(ROLES[r], t) for r, t in db.talk(chat, tuple(ROLES))]
             try:
-                text, keys, call, d = await brain.reply_business(words, before)
+                text, keys, call, d = await brain.reply_live(words, before, T.BRAIN_BUSINESS)
             except brain.BrainError as e:  # людина збою не бачить, повідомлення є в чаті власниці
                 await brain.warn(bot, e)
                 await tell(bot, owner, msg, words)
                 return
-            if not d.get("answer") and not d.get("to_owner"):
+            if brain.quiet(d):
                 db.say_add(chat, "b_skip", "", ai=1)  # не про магазин: мовчимо і текст не зберігаємо
                 return
             db.say_add(chat, "b_user", words, ai=1)
             db.log_ev(chat, "ai_q", "biz")
-            text = text or T.BIZ_UNSURE
         else:
             db.say_add(chat, "b_user", (f"({file}) " if file else "") + words[:brain.MAX_TEXT])
         if quiet(chat):  # поки Claude думав, власниця відповіла сама
@@ -154,9 +153,9 @@ async def respond(bot, msg, owner):
             if not text and now - int(db.kv(key) or 0) < 600:  # кілька фото поспіль: кажемо один раз
                 return await copy(bot, owner, msg)
             db.kv(key, now)
-            text = brain.with_passed(text, T.BIZ_PASSED, T.BIZ_PASSED_SHORT) if text else T.BIZ_PASSED
-        if not db.talk(chat, ("b_agent",), n=1, hours=24 * 7):
-            text = T.BIZ_HELLO + "\n\n" + text
+            text = brain.hold(text, d)
+        if not db.talk(chat, ("b_agent", "b_owner"), n=1):
+            text = brain.hello(text)
         if await answer(bot, msg, owner, text, keys):
             db.say_add(chat, "b_agent", text)
         await copy(bot, owner, msg)

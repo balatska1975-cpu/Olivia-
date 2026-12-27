@@ -95,8 +95,19 @@ def move(pid, old, new, rev=None, **f):
 
 # ================== адреса для файлів ==================
 
+def model_photos(key):
+    """Фото моделі, які справді є в папці images."""
+    p = T.PRODUCT_PHOTOS.get(key) or []
+    here = os.path.dirname(os.path.abspath(__file__))
+    return [os.path.join(here, x) for x in ([p] if isinstance(p, str) else p) if x.endswith(".jpg") and os.path.isfile(os.path.join(here, x))]
+
+
+def model_files():
+    return {os.path.basename(f): f for k in T.PRODUCTS for f in model_photos(k)}
+
+
 class _Files(BaseHTTPRequestHandler):
-    """Віддає тільки файли постів із папки igm. Нічого іншого з диска не видно."""
+    """Віддає тільки файли постів із папки igm і фото моделей, які є в продажу. Нічого іншого з диска не видно."""
     timeout = 60
     server_version, sys_version = "agent", ""
 
@@ -105,10 +116,12 @@ class _Files(BaseHTTPRequestHandler):
         if path in ("/", "/igm/ping"):
             return self._out(200, b"ok", "text/plain")
         name = path[5:] if path.startswith("/igm/") else ""
-        if not NAME.fullmatch(name):
+        file = os.path.join(DIR, name) if NAME.fullmatch(name) else model_files().get(path[6:]) if path.startswith("/foto/") else None
+        if not file:
             return self._out(404, b"", "text/plain")
+        name = file
         try:
-            with open(os.path.join(DIR, name), "rb") as f:
+            with open(file, "rb") as f:
                 size = os.fstat(f.fileno()).st_size
                 a, b, code = 0, size - 1, 200
                 m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
