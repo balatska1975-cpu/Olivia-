@@ -315,6 +315,30 @@ async def trouble(bot, e):
         await posts.tell_owners(bot, T.DM_TROUBLE.format(why=e))
 
 
+# ================== реклама ==================
+
+async def from_ad(conv):
+    """Чи прийшла людина з реклами за останній тиждень. Не дізнались: не біда, правила про рекламу діють і так."""
+    seen = int(db.kv(f"dm_ad:{conv}") or 0)
+    if not seen:
+        try:
+            r = (await call("GET", f"/conversations/{quote(conv, safe='')}", params={"accountId": db.kv("dm_acc")})).get("referral") or {}
+        except DMError as e:
+            log.warning("referral: %s", e)
+            return False
+        if r.get("kind") != "ad":
+            return False
+        seen = instagram._ts(r.get("capturedAt")) or int(time.time())
+        db.kv(f"dm_ad:{conv}", int(seen))
+    return time.time() - seen < 7 * DAY
+
+
+def ad_rules(came):
+    """Правила на час реклами. Реклами немає (T.AD_MODELS порожній): нічого не додаємо."""
+    names = [f"{T.PRODUCTS[k][0]} ({k})" for k in T.AD_MODELS if k in T.PRODUCTS]
+    return "\n\n" + T.BRAIN_AD.format(models="; ".join(names), came=T.BRAIN_AD_CAME if came else "") if names else ""
+
+
 # ================== дані для відправки ==================
 SHIP = re.compile(r"(?<!\w)(?:відділен|поштомат|отделен|індекс|индекс|адрес|вул\b|вулиц)", re.I)
 
@@ -411,7 +435,7 @@ async def talk(bot, c, uid, msgs, who, new):
         if now - note[0] < 7 * DAY:  # розмова почалась із коментаря під постом
             before = [("user", note[1])] + before
         try:
-            answer, keys, need, d = await brain.reply_live(words, before, T.BRAIN_DIRECT)
+            answer, keys, need, d = await brain.reply_live(words, before, T.BRAIN_DIRECT + ad_rules(T.AD_MODELS and await from_ad(conv)))
             ai = True
             if brain.quiet(d):
                 db.say_add(uid, "d_skip", "", ai=1)  # особисте чи реклама: мовчимо, текст не зберігаємо
@@ -598,7 +622,7 @@ async def copy(bot, c, uid):
             lines.append("…")
             break
         lines.append(f"<b>{T.DM_WHO[role]}:</b> {esc(text[:700])}")
-    text = T.DM_COPY.format(who=person(c), date=f"{today:%d.%m}", rows="\n\n".join(reversed(lines)))
+    text = T.DM_COPY.format(who=person(c) + (T.DM_FROM_AD if db.kv(f"dm_ad:{c['id']}") else ""), date=f"{today:%d.%m}", rows="\n\n".join(reversed(lines)))
     for a in config.ADMIN_IDS[:1]:
         old = json.loads(db.kv(f"dm_copy:{c['id']}") or "{}")
         try:
