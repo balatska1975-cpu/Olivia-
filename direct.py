@@ -315,6 +315,32 @@ async def trouble(bot, e):
         await posts.tell_owners(bot, T.DM_TROUBLE.format(why=e))
 
 
+# ================== дані для відправки ==================
+SHIP = re.compile(r"(?<!\w)(?:відділен|поштомат|отделен|індекс|индекс|адрес|вул\b|вулиц)", re.I)
+
+
+def form_of(conv):
+    """Чи просили вже в людини дані: [коли, {модель: розмір}, її слова, чи дані вже надійшли]. Пам'ятаємо 3 дні."""
+    f = json.loads(db.kv(f"dm_form:{conv}") or '[0, {}, "", false]')
+    return f if time.time() - f[0] < 3 * DAY else None
+
+
+SIZE = re.compile(r"(?<!\w)(2XL|3XL|XXL|XL|[SML])(?!\w)")
+
+
+def chosen(old, keys, *texts):
+    """Додає обрані моделі з розміром. Розмір беремо з відповіді агента, а якщо там немає, зі слів людини."""
+    found = [SIZE.findall(t.upper().translate(str.maketrans("МХЛС", "MXLS"))) for t in texts]
+    size = next((x[0] for x in found if len(set(x)) == 1), "")
+    return {**old, **{k: size or old.get(k, "") for k in keys}}
+
+
+def form_line(conv):
+    """Що саме обрала людина: рядок для власниці поруч із її даними."""
+    f = form_of(conv)
+    return T.DM_CHOSE.format(what=esc("; ".join(T.PRODUCTS[k][0] + (f", розмір {s}" if s else "") for k, s in f[1].items() if k in T.PRODUCTS) or "?"), text=esc(f[2])) if f else ""
+
+
 # ================== розмова ==================
 
 def file_of(m):
@@ -364,6 +390,7 @@ async def talk(bot, c, uid, msgs, who, new):
         db.say_add(uid, "d_user", words[:brain.MAX_TEXT])
         return await copy(bot, c, uid)
     answer, keys, need, ai, d = "", [], True, False, {}
+    form, ask, picked = form_of(conv), False, {}
     if text and not any(file_of(m) for m in new) and len(words) <= brain.MAX_TEXT and not brain.PRIVATE.search(words) and brain.left_today(uid):
         first = msgs.index(new[0])
         before = [({"via": "owner", "share": "owner", "auto": "agent"}.get(w, w), line(m)) for m, w in zip(msgs[:first], who[:first]) if now - at(m) < DAY and line(m)][-8:]
@@ -378,6 +405,19 @@ async def talk(bot, c, uid, msgs, who, new):
                 return
         except brain.BrainError as e:  # людина збою не бачить: повідомлення йде власниці
             await brain.warn(bot, e)
+    if not ai and form and brain.PRIVATE.search(words):  # просили дані для відправки, і людина їх надіслала
+        d = {"order": True}
+    elif ai and (d.get("form") or (d.get("order") and not form and keys and not SHIP.search(words))):
+        picked = chosen(form[1] if form else {}, keys, answer, text)
+        if form and form[3]:  # дані вже є: це ще одна річ до замовлення
+            d, need, answer = {**d, "order": True}, True, ""
+        else:
+            ask, asks = True, need and bool(d.get("to_owner")) and "?" in text
+            answer = (answer + "\n\n" if answer else "") + (T.LIVE_FORM_AGAIN if form else T.LIVE_FORM)
+            need = False
+            if asks:  # заразом спитала те, чого агент не знає
+                await tell(bot, c, words, need=True)
+                answer += "\n\n" + T.LIVE_FORM_ASK
     last = await read(conv, 10)
     if own_time(last, roles(conv, last)) >= at(new[-1]):  # поки Claude думав, власниця відповіла сама
         return
@@ -389,6 +429,8 @@ async def talk(bot, c, uid, msgs, who, new):
             db.say_add(uid, "d_agent", T.DM_LIKED)
         return await copy(bot, c, uid)
     if need:
+        if form and d.get("order"):
+            db.kv(f"dm_form:{conv}", json.dumps([int(form[0]), picked or form[1], form[2], True]))
         await tell(bot, c, words, need=True)
         quick = not answer and now - num(f"dm_said:{conv}") < 600  # «уточню» двічі поспіль не кажемо
         answer = "" if quick else brain.hold(answer, d)
@@ -403,6 +445,8 @@ async def talk(bot, c, uid, msgs, who, new):
         rid = db.say_add(uid, "d_agent", answer)  # до відправки: навіть без номера впізнаємо своє повідомлення
         try:
             remember(f"dm_sent:{conv}", await send(conv, answer, key))
+            if ask:
+                db.kv(f"dm_form:{conv}", json.dumps([int(now), picked, " / ".join(x for x in (form[2] if form else "", words[:200]) if x)[-400:], False]))
             if keys and (d.get("photo") or (PHOTO.search(text) and "?" not in answer)):
                 await photos(bot, c, uid, words, keys, key)
         except DMError as e:
@@ -476,7 +520,7 @@ def person(c):
 async def tell(bot, c, words, need=False, why=None):
     """Питання власниці з кнопкою ➕. need: якщо не дійшло нікому, спробуємо все спочатку."""
     name = str(c.get("participantName") or c.get("participantUsername") or T.DM_NOBODY)
-    text, ok = T.DM_QUESTION.format(who=person(c), text=esc(words[:3000])) + (T.DM_NOT_SENT.format(why=why) if why else ""), False
+    text, ok = T.DM_QUESTION.format(who=person(c), text=esc(words[:3000]) + form_line(c["id"])) + (T.DM_NOT_SENT.format(why=why) if why else ""), False
     mark = hashlib.sha1((words + str(why or "")).encode()).hexdigest()
     old = json.loads(db.kv(f"dm_told:{c['id']}") or '["", 0]')
     if old[0] == mark and time.time() - old[1] < 300:  # повтор після збою: друге таке саме не шлемо
