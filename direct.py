@@ -180,8 +180,8 @@ def _same(text):
 def roles(conv, msgs):
     """Хто написав кожне повідомлення: user, agent, owner (сама в Instagram), via (власниця через агента), auto (автовідповідь),
     share (власниця поширила пост чи фото без слів людині, яка добу не писала: це не розмова)."""
-    uid, sent, via = uid_of(conv), set(load(f"dm_sent:{conv}")), set(load(f"dm_via_ids:{conv}"))
-    texts = {_same(t) for _, t in db.talk(uid, ("d_agent",), n=30, hours=72)}  # якщо номер повідомлення не дійшов до нас
+    uid, sent, via = uid_of(conv), set(load(f"dm_sent:{conv}")) | set(load("dm_private")), set(load(f"dm_via_ids:{conv}"))
+    texts = {_same(t) for _, t in db.talk(uid, ("d_agent",), n=30, hours=72)} | {_same(f"{h} {t}") for h in (T.LIVE_HELLO, T.LIVE_HELLO_EVENING) for t in (T.KM_DM_SIZE, T.KM_DM_ORDER, T.KM_DM_PHOTO)}  # якщо номер повідомлення не дійшов до нас
     out, last_in, last_our = [], 0, 0
     for m in msgs:
         if m.get("direction") == "incoming":
@@ -360,6 +360,9 @@ async def talk(bot, c, uid, msgs, who, new):
     if text and not any(file_of(m) for m in new) and len(words) <= brain.MAX_TEXT and not brain.PRIVATE.search(words) and brain.left_today(uid):
         first = msgs.index(new[0])
         before = [({"via": "owner", "share": "owner", "auto": "agent"}.get(w, w), line(m)) for m, w in zip(msgs[:first], who[:first]) if now - at(m) < DAY and line(m)][-8:]
+        note = json.loads(db.kv(f"dm_note:{str(c.get('participantUsername') or '').lstrip('@').lower()}") or '[0, ""]')
+        if now - note[0] < 7 * DAY:  # розмова почалась із коментаря під постом
+            before = [("user", note[1])] + before
         try:
             answer, keys, need, d = await brain.reply_live(words, before, T.BRAIN_DIRECT)
             ai = True

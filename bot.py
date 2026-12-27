@@ -1,7 +1,7 @@
 """Кістяк AI-агента в Telegram: меню, про мене, продукти, кабінет, питання власниці, розсилки, фото, подарунок,
 підписка на канал (за бажанням), звіт власниці о 9:00, «Агента оновлено».
 Пости в групи й канал за словом власниці: posts.py і ai.py. Відповіді людям і завдання власниці через Claude: brain.py. Питання в групі: group.py. Ранкові привітання: morning.py.
-Асистент в особистих власниці: assistant.py. Публікація в Instagram через Zernio: instagram.py. Відповіді в Direct: direct.py.
+Асистент в особистих власниці: assistant.py. Публікація в Instagram через Zernio: instagram.py. Відповіді в Direct: direct.py. Коментарі під постами: comments.py.
 Команди, меню, /admin і /stats: commands.py (список у T.COMMANDS). Копія бази: backup.py.
 Запуск: python bot.py. Тексти в texts.py, налаштування в config.py, база в db.py.
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
@@ -24,6 +24,7 @@ import assistant
 import backup
 import brain
 import commands
+import comments
 import config
 import db
 import direct
@@ -541,7 +542,7 @@ async def show_admin(chat_id, context, edit_msg=None):
     sources = "\n".join(f"• {esc(src_name(s))}: {n}" for s, n in src) or "• поки нікого"
     text = T.ADMIN_MENU.format(total=total, week=week, sources=sources)
     rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")],
-            [(T.BTN_NEW_POST, "pb:new")], [(T.BTN_IG, "ig:show"), (T.BTN_DM, "dm:show")], [(T.BTN_MORNING, "mg:show")], [(T.BTN_GROUPS, "pb:groups"), (T.BTN_PLAN, "pb:plan")], [(T.BTN_STATS, "adm")]]
+            [(T.BTN_NEW_POST, "pb:new")], [(T.BTN_IG, "ig:show"), (T.BTN_DM, "dm:show")], [(T.BTN_KM, "km:show")], [(T.BTN_MORNING, "mg:show")], [(T.BTN_GROUPS, "pb:groups"), (T.BTN_PLAN, "pb:plan")], [(T.BTN_STATS, "adm")]]
     if launch:
         rows = launch.admin_rows() + rows
     markup = kb(rows)
@@ -610,6 +611,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif config.is_admin(uid) and data in ("as:on", "as:off"):
         await posts._no_buttons(context.bot, uid, q.message.message_id)
         await assistant.switch(context.bot, uid, data[3:])
+    elif config.is_admin(uid) and data in ("km:on", "km:off", "km:show"):
+        if data != "km:show":
+            await posts._no_buttons(context.bot, uid, q.message.message_id)
+        await comments.switch(context.bot, uid, data[3:])
     elif config.is_admin(uid) and data in ("dm:on", "dm:off", "dm:show"):
         if data != "dm:show":
             await posts._no_buttons(context.bot, uid, q.message.message_id)
@@ -648,6 +653,8 @@ def answer_target(target):
     """(чат, повідомлення в групі або None, ім'я). У базі: ID людини, «g|група|повідомлення|ім'я» або «d|розмова в Direct|ім'я»."""
     if str(target).startswith("d|"):
         return 0, None, target.split("|", 2)[2]
+    if str(target).startswith("k|"):
+        return 0, None, target.split("|", 3)[3]
     if str(target).startswith("g|"):
         _, chat, mid, name = target.split("|", 3)
         return int(chat), int(mid), name
@@ -661,7 +668,7 @@ async def answer_start(bot, uid, mid):
         return
     _, in_group, name = answer_target(target)
     state(uid, f"ans:{mid}")
-    head = T.DM_ANSWER_TO if target.startswith("d|") else T.ANSWER_TO
+    head = T.DM_ANSWER_TO if target.startswith("d|") else T.KM_ANSWER_TO if target.startswith("k|") else T.ANSWER_TO
     await bot.send_message(uid, head.format(name=esc(name), where=T.ANSWER_GROUP if in_group else T.ANSWER_PRIVATE),
                            parse_mode=HTML, reply_markup=kb([[(T.BTN_CANCEL, "ans_no")]]))
 
@@ -670,6 +677,8 @@ async def answer(bot, msg, target, more=False):
     """Надсилає відповідь людині в особисті або в групу під її питанням. Голосове й фото йдуть як є."""
     if str(target).startswith("d|"):
         return await direct.owner_answer(bot, msg, target)
+    if str(target).startswith("k|"):
+        return await comments.owner_answer(bot, msg, target)
     chat, mid, _ = answer_target(target)
     k = {"reply_parameters": ReplyParameters(mid, allow_sending_without_reply=True)} if mid else {}
     try:
@@ -855,8 +864,8 @@ def report_text(day=None):
         acts.setdefault(name, set()).add(e["user_id"])
     top = sorted(acts.items(), key=lambda x: -len(x[1]))[:10]
     text = T.REPORT.format(
-        date=(today - timedelta(days=1)).strftime("%d.%m"), active=len({e["user_id"] for e in evs if e["ev"] not in ("group_q", "biz_q", "dm_q") and e["extra"] not in ("group", "biz", "dm")}), new=len(new),
-        questions=sum(1 for e in evs if e["ev"] in ("question", "message", "group_q", "biz_q", "dm_q")),
+        date=(today - timedelta(days=1)).strftime("%d.%m"), active=len({e["user_id"] for e in evs if e["ev"] not in ("group_q", "biz_q", "dm_q", "km_q") and e["extra"] not in ("group", "biz", "dm", "km")}), new=len(new),
+        questions=sum(1 for e in evs if e["ev"] in ("question", "message", "group_q", "biz_q", "dm_q", "km_q")),
         ai=sum(1 for e in evs if e["ev"] == "ai_q"),
         sources="\n".join(f"• {esc(k)}: {v}" for k, v in src.most_common(8)) or T.REPORT_NONE,
         acts="\n".join(f"• {esc(k)}: {len(v)}" for k, v in top) or T.REPORT_NONE)
@@ -933,7 +942,7 @@ async def post_init(app: Application):
 # Кожна команда з T.COMMANDS має тут свою функцію. Меню й /admin оновляться самі.
 HANDLERS = {"start": start, "menu": menu_cmd, "zvyazok": contact_cmd,
             "admin": commands.admin_cmd, "stats": commands.stats_cmd, "post": post_cmd, "plan": posts.plan_cmd, "instagram": instagram.cmd,
-            "pryvitannia": morning_cmd, "rozsylka": broadcast_cmd, "grupy": posts.groups_cmd, "zvit": report_cmd, "asystent": assistant.cmd, "direct": direct.cmd,
+            "pryvitannia": morning_cmd, "rozsylka": broadcast_cmd, "grupy": posts.groups_cmd, "zvit": report_cmd, "asystent": assistant.cmd, "direct": direct.cmd, "komentari": comments.cmd,
             "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
 
 
@@ -951,6 +960,7 @@ def main():
     posts.add_handlers(app)
     instagram.add_handlers(app)
     direct.add_handlers(app)
+    comments.add_handlers(app)
     group.add_handlers(app)
     morning.add_handlers(app)
     app.add_handler(CallbackQueryHandler(on_callback))
