@@ -933,7 +933,7 @@ async def post_init(app: Application):
     # «Агента оновлено»: один раз на кожну нову версію з texts.VERSION
     if db.kv("version") != T.VERSION:
         db.kv("version", T.VERSION)
-        await notify_admins(app.bot, T.ADMIN_UPDATED.format(version=T.VERSION, notes="\n".join(f"• {n}" for n in T.NOTES)) + "\n\n" + backup.disk_line() + "\n" + await brain.check() + "\n" + await direct.check())
+        await notify_admins(app.bot, T.ADMIN_UPDATED.format(version=T.VERSION, notes="\n".join(f"• {n}" for n in T.NOTES)) + "\n\n" + backup.disk_line() + "\n" + await brain.check() + "\n" + await direct.check() + "\n" + await comments.check())
     elif backup.disk_ok() is False:
         await posts.tell_main(app.bot, T.DISK_BAD)
     await commands.refresh_lists(app.bot)

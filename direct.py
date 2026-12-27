@@ -42,7 +42,7 @@ class DMError(Exception):
 
     def __init__(self, text, hard=False):
         super().__init__(text)
-        self.hard = hard
+        self.hard, self.code = hard, 0
 
 
 # ================== Zernio ==================
@@ -80,7 +80,9 @@ async def call(method, path, body=None, params=None, key=""):
     if code >= 400:
         if code == 429:
             _wait[0] = time.time() + 60
-        raise _why(code, d)
+        e = _why(code, d)
+        e.code = code
+        raise e
     return d
 
 

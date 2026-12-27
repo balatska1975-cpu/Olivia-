@@ -38,6 +38,7 @@ ALBUM_WAIT = 2.5                 # альбом приходить окреми�
 RESUME = 1800                    # після перезапуску продовжуємо підтверджену публікацію, якщо їй менше 30 хвилин
 GIVE_UP = 3 * 3600               # скільки чекаємо результат від Zernio
 esc, say, kb, state = posts.esc, posts.say, posts.kb, posts.state
+HOOKS = {}  # адреса → функція(заголовки, тіло), True якщо прийнято
 _albums, _busy, _active, _skip = {}, {}, set(), set()
 
 # «В інстаграм: …», «Опублікуй в інсту …»: слова для агента, в опис поста не йдуть
@@ -155,6 +156,19 @@ class _Files(BaseHTTPRequestHandler):
             self.close_connection = True
 
     do_HEAD = do_GET
+
+    def do_POST(self):
+        """Сповіщення від Zernio (comments.py). Без правильного підпису нічого не приймаємо."""
+        take, n = HOOKS.get(self.path.split("?")[0]), self.headers.get("Content-Length") or ""
+        if not take or not n.isdigit() or not 0 < int(n) <= 262144:
+            self.close_connection = True
+            return self._out(404, b"", "text/plain")
+        try:
+            ok = take(self.headers, self.rfile.read(int(n)))
+        except Exception:
+            log.exception("hook")
+            return self._out(500, b"", "text/plain")
+        self._out(200 if ok else 401, b"ok" if ok else b"", "text/plain")
 
     def _out(self, code, body, kind, extra=None):
         self.send_response(code)

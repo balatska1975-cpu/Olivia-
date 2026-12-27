@@ -1,10 +1,16 @@
 """Відповіді на коментарі під постами в Instagram через Zernio (API v2, спільне з direct.py). Думає Claude (brain.reply_comment).
 Коротка відповідь під постом; замовлення й фото: одне повідомлення в Direct і «Написала вам у Дірект»; скарги й невідоме власниці з ➕.
-Zernio оновлює коментарі до 10 хвилин, тому пост, де змінилась їх кількість, перечитуємо ще HOT секунд.
+Швидкий шлях: Zernio сам надсилає новий коментар на PUBLIC_URL/zernio (підпис перевіряємо), відповідь за кілька секунд.
+Запасний: раз на EVERY секунд питаємо самі. Список у Zernio оновлюється до 10 хвилин, тому пост зі зміненою кількістю перечитуємо ще HOT секунд.
 Лише нові коментарі після ввімкнення. Де власниця вже відповіла сама, мовчимо."""
+import asyncio
+import base64
 import hashlib
+import hmac
 import json
 import logging
+import os
+import queue
 import re
 import time
 from datetime import datetime
@@ -16,6 +22,7 @@ import brain
 import config
 import db
 import direct
+import instagram
 import posts
 import texts as T
 from direct import DMError
@@ -29,7 +36,8 @@ AT_ONCE = 10         # відповідей за один прохід: щоб I
 LATE = 86400         # давніший коментар (агент не працював) передаємо власниці
 TRIES = 5
 LINK = re.compile(r"https?://|www\.|t\.me/|\b[\w-]+\.(?:com|ua|net|org|shop|store|ru)\b", re.I)
-_tries = {}
+PATH = "/zernio"
+_tries, _events, _lock = {}, queue.Queue(1000), asyncio.Lock()
 
 
 def is_on():
@@ -53,6 +61,14 @@ def ours(c):
 
 def at(c):
     return direct.instagram._ts(c.get("createdTime"))
+
+
+def short(cid):
+    return str(cid or "").split(":")[-1]
+
+
+def done(c):
+    return bool(db.kv(f"km_c:{short(c['id'])}"))
 
 
 def key(kind, cid):
@@ -112,17 +128,107 @@ async def switch(bot, uid, act):
         db.kv("km_on", "1")
     elif act == "off":
         db.kv("km_on", "")
-    await posts.say(bot, uid, T.KM_IS_ON if is_on() else T.KM_IS_OFF,
+    await posts.say(bot, uid, T.KM_IS_ON.format(speed=await check() or T.KM_SLOW) if is_on() else T.KM_IS_OFF,
                     posts.kb([[(T.BTN_BIZ_OFF, "km:off") if is_on() else (T.BTN_BIZ_ON, "km:on")]]))
 
 
-# ================== перевірка нового ==================
+# ================== швидкі сповіщення від Zernio ==================
+
+def take(headers, body):
+    """Працює в потоці сервера: перевіряє підпис і кладе подію в чергу."""
+    secret, mid, ts = db.kv("km_secret") or "", headers.get("webhook-id") or "", headers.get("webhook-timestamp") or ""
+    if not secret or not ts.isdigit() or abs(time.time() - int(ts)) > 600:
+        return False
+    want = base64.b64encode(hmac.new(base64.b64decode(secret[6:]), f"{mid}.{ts}.".encode() + body, hashlib.sha256).digest()).decode()
+    if not any(hmac.compare_digest(x.encode(), f"v1,{want}".encode()) for x in (headers.get("webhook-signature") or "").split()):
+        return False
+    d = json.loads(body)
+    if d.get("type") == "comment.received" and not d.get("dataTruncated"):
+        try:
+            _events.put_nowait(d.get("data") or {})
+        except queue.Full:  # запасна перевірка підбере
+            pass
+    return True
+
+
+async def hook():
+    """Просить Zernio надсилати нові коментарі сюди. True, якщо налаштовано."""
+    if not config.PUBLIC_URL:
+        return False
+    url, now = config.PUBLIC_URL + PATH, int(time.time())
+    have = json.loads(db.kv("km_hook") or "{}")
+    if have.get("url") == url:
+        if now - have.get("at", 0) < 6 * 3600:
+            return True
+        try:  # Zernio вимикає адресу, яка довго не відповідала
+            d = await direct.call("GET", f"/webhooks/{have['id']}")
+            if d.get("isActive") is False:
+                await direct.call("PATCH", f"/webhooks/{have['id']}", {"isActive": True})
+            db.kv("km_hook", json.dumps({**have, "at": now}))
+            return True
+        except DMError as e:
+            if e.code != 404:
+                return True
+    secret = "whsec_" + base64.b64encode(os.urandom(32)).decode()
+    db.kv("km_secret", secret)
+    d = await direct.call("POST", "/webhooks", {"name": "Olivia agent comments", "url": url, "events": ["comment.received"], "secret": secret,
+                                                "accountIds": [db.kv("dm_acc")]}, key="km-hook-" + hashlib.sha1(secret.encode()).hexdigest())
+    db.kv("km_hook", json.dumps({"id": d.get("id"), "url": url, "at": now}))
+    return True
+
+
+async def check():
+    """Рядок у «Агента оновлено» і в /komentari."""
+    if not is_on():
+        return ""
+    try:
+        return T.KM_FAST if await hook() else T.KM_SLOW
+    except DMError as e:
+        log.warning("hook: %s", e)
+        return T.KM_SLOW
+
+
+async def fast_job(context):
+    while not _events.empty():
+        data = _events.get_nowait()
+        if not is_on():
+            continue
+        try:
+            async with _lock:
+                await event(context.bot, data)
+        except DMError as e:  # запасна перевірка спробує ще
+            await trouble(context.bot, e)
+
+
+async def event(bot, data):
+    c, p = data.get("object") or {}, data.get("post") or {}
+    if not c.get("id") or data.get("isLive") or (data.get("ad") or {}).get("isDarkPost"):
+        return
+    c["createdTime"] = c.get("createdTime") or direct.iso(time.time())
+    if ours(c) or done(c) or at(c) < direct.num("km_from"):
+        return
+    post, top, thread = {**p, "id": p.get("platformPostId") or p.get("id")}, c, []
+    if c.get("parentId"):  # відповідь у гілці: дивимось, чи говорять з нами
+        tree = await read(post)
+        top = next((x for x in tree if short(x["id"]) == short(c["parentId"])), None)
+        if not top:
+            return
+        thread = [x for x in sorted([top] + (top.get("replies") or []), key=at) if at(x) <= at(c) and short(x.get("id")) != short(c["id"])]
+        if not any(ours(x) for x in thread):
+            return
+    if await safe(bot, post, top, c, thread):
+        db.kv(f"km_c:{short(c['id'])}", 1)
+
+
+# ================== запасна перевірка ==================
 
 async def job(context):
     if not is_on() or time.time() < direct._wait[0]:
         return
+    await check()
     try:
-        await poll(context.bot)
+        async with _lock:
+            await poll(context.bot)
         db.kv("km_bad", "")
     except DMError as e:
         await trouble(context.bot, e)
@@ -169,7 +275,7 @@ async def poll(bot):
                 return
             left -= 1
             if await safe(bot, p, top, c, thread):
-                direct.remember(f"km_seen:{p['id']}", [c["id"]], 500)
+                db.kv(f"km_c:{short(c['id'])}", 1)
 
 
 def fresh(post, tree):
@@ -178,7 +284,7 @@ def fresh(post, tree):
     for top in tree:
         thread = sorted([top] + [r for r in top.get("replies") or [] if r.get("id")], key=at)
         for i, c in enumerate(thread):
-            if ours(c) or at(c) < start or c["id"] in seen:
+            if ours(c) or at(c) < start or c["id"] in seen or done(c):
                 continue
             if any(ours(x) for x in thread[i + 1:]):  # уже відповіли: ми або власниця
                 continue
@@ -309,4 +415,6 @@ async def owner_answer(bot, msg, target):
 
 
 def add_handlers(app):
+    instagram.HOOKS[PATH] = take
+    app.job_queue.run_repeating(fast_job, interval=5, first=20, job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 30})
     app.job_queue.run_repeating(job, interval=EVERY, first=45, job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 60})
