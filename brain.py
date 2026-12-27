@@ -185,11 +185,26 @@ async def reply_live(text, before, rules):
     call = bool(call or d.get("order") or WAIT.search(answer))
     if d.get("bot") and not answer and not d.get("to_owner"):
         call = False
-    answer = HELLO.sub("", answer, count=1) if HELLO.match(answer) else answer
-    answer = re.sub(r"[^.!?\n]+[.!?❤✨🫶]*", lambda m: "" if WAIT.search(m[0]) or SELF.search(m[0]) else m[0], answer).strip()
+    answer = _clean(answer)
     if d.get("bot"):  # прямо спитали, чи це бот: завжди правда, тими самими словами
         answer = (T.LIVE_BOT + " " + answer).strip()
     return answer[:1].upper() + answer[1:], keys, call, d
+
+
+def _clean(answer):
+    """Без привітання, обіцянок і слів про себе: це додає програма."""
+    answer = HELLO.sub("", answer, count=1) if HELLO.match(answer) else answer
+    return re.sub(r"[^.!?\n]+[.!?❤✨🫶]*", lambda m: "" if WAIT.search(m[0]) or SELF.search(m[0]) else m[0], answer).strip()
+
+
+async def reply_comment(text, before, post):
+    """Коментар під постом в Instagram, бачать усі. Повертає (відповідь або "", [моделі], чи кликати власницю, поля)."""
+    answer, keys, _, d = await _people(T.BRAIN_PEOPLE + "\n\n" + T.BRAIN_COMMENT, {"пост магазину, під яким пишуть": post, "новий коментар": text}, before,
+                                       ("answer", "order", "sized", "photo", "thanks", "bot"))
+    answer = _clean(answer)
+    if d.get("bot"):
+        return T.LIVE_BOT, keys, False, {**d, "answer": True, "order": False, "photo": False, "thanks": False}
+    return answer[:1].upper() + answer[1:], keys, bool(d.get("to_owner")), d
 
 
 def liked(d):
