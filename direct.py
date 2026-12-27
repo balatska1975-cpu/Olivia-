@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -114,8 +115,8 @@ async def read(conv, limit=30):
     return sorted(reversed(out), key=at)  # в одну секунду: порядок Zernio
 
 
-async def send(conv, text, key, human=False):
-    body = {"conversationId": conv, "message": text}
+async def send(conv, text, key, human=False, photo=""):
+    body = {"conversationId": conv, **({"attachmentUrl": photo, "attachmentType": "image"} if photo else {"message": text})}
     if human:  # лише для відповіді, яку власниця написала сама
         body.update(messagingType="MESSAGE_TAG", messageTag="HUMAN_AGENT")
     for i in range(2):
@@ -165,10 +166,11 @@ def _same(text):
 
 
 def roles(conv, msgs):
-    """Хто написав кожне повідомлення: user, agent, owner (сама в Instagram), via (власниця через агента), auto (автовідповідь)."""
+    """Хто написав кожне повідомлення: user, agent, owner (сама в Instagram), via (власниця через агента), auto (автовідповідь),
+    share (власниця поширила пост чи фото без слів людині, яка добу не писала: це не розмова)."""
     uid, sent, via = uid_of(conv), set(load(f"dm_sent:{conv}")), set(load(f"dm_via_ids:{conv}"))
     texts = {_same(t) for _, t in db.talk(uid, ("d_agent",), n=30, hours=72)}  # якщо номер повідомлення не дійшов до нас
-    out, last_in = [], 0
+    out, last_in, last_our = [], 0, 0
     for m in msgs:
         if m.get("direction") == "incoming":
             last_in = at(m)
@@ -177,8 +179,15 @@ def roles(conv, msgs):
             out.append("via")
         elif m["id"] in sent or _same(m.get("message")) in texts:
             out.append("agent")
+            last_our = at(m)
         else:
-            out.append("auto" if last_in and at(m) - last_in <= AUTO else "owner")
+            words = re.sub(r"https?://\S+", "", m.get("message") or "").strip()
+            if not words and last_our and at(m) - last_our <= 120:  # наше фото, номер якого не дійшов
+                out.append("agent")
+            elif not words and at(m) - last_in > DAY:
+                out.append("share")
+            else:
+                out.append("auto" if last_in and at(m) - last_in <= AUTO else "owner")
     return out
 
 
@@ -335,17 +344,16 @@ async def talk(bot, c, uid, msgs, who, new):
         await tell(bot, c, words, need=True)  # відповідь Ользі, давнє або згадка в сторіс: людині нічого не пишемо
         db.say_add(uid, "d_user", words[:brain.MAX_TEXT])
         return await copy(bot, c, uid)
-    answer, keys, need, ai = "", [], True, False
+    answer, keys, need, ai, d = "", [], True, False, {}
     if text and not any(file_of(m) for m in new) and len(words) <= brain.MAX_TEXT and not brain.PRIVATE.search(words) and brain.left_today(uid):
         first = msgs.index(new[0])
-        before = [({"via": "owner", "auto": "agent"}.get(w, w), line(m)) for m, w in zip(msgs[:first], who[:first]) if now - at(m) < DAY and line(m)][-8:]
+        before = [({"via": "owner", "share": "owner", "auto": "agent"}.get(w, w), line(m)) for m, w in zip(msgs[:first], who[:first]) if now - at(m) < DAY and line(m)][-8:]
         try:
-            answer, keys, need, d = await brain.reply_direct(words, before)
+            answer, keys, need, d = await brain.reply_live(words, before, T.BRAIN_DIRECT)
             ai = True
-            if not d.get("answer") and not d.get("to_owner"):
+            if brain.quiet(d):
                 db.say_add(uid, "d_skip", "", ai=1)  # особисте чи реклама: мовчимо, текст не зберігаємо
                 return
-            answer = answer or T.BIZ_UNSURE
         except brain.BrainError as e:  # людина збою не бачить: повідомлення йде власниці
             await brain.warn(bot, e)
     last = await read(conv, 10)
@@ -353,20 +361,21 @@ async def talk(bot, c, uid, msgs, who, new):
         return
     if need:
         await tell(bot, c, words, need=True)
-        quick = not answer and now - num(f"dm_said:{conv}") < 600  # кілька фото поспіль: кажемо один раз
-        answer = "" if quick else brain.with_passed(answer, T.BIZ_PASSED, T.BIZ_PASSED_SHORT) if answer else T.BIZ_PASSED
+        quick = not answer and now - num(f"dm_said:{conv}") < 600  # «уточню» двічі поспіль не кажемо
+        answer = "" if quick else brain.hold(answer, d)
         db.kv(f"dm_said:{conv}", int(now))
     db.say_add(uid, "d_user", words[:brain.MAX_TEXT], ai=int(ai))
     if ai:
         db.log_ev(uid, "ai_q", "dm")
     if answer:
-        if not db.talk(uid, ("d_agent",), n=1, hours=24 * 7):
-            answer = T.BIZ_HELLO + "\n\n" + answer
-        old = " ".join(m.get("message") or "" for m in msgs)
-        answer = fit(answer, links(bot, keys, old))
+        if not any(w in ("agent", "owner", "via") and now - at(m) < DAY for m, w in zip(msgs, who)):
+            answer = brain.hello(answer)
+        answer = cut(answer, MAX)
         rid = db.say_add(uid, "d_agent", answer)  # до відправки: навіть без номера впізнаємо своє повідомлення
         try:
             remember(f"dm_sent:{conv}", await send(conv, answer, key))
+            if d.get("photo") and keys:
+                await photos(bot, c, uid, words, keys, key)
         except DMError as e:
             with db.conn() as x:
                 x.execute("DELETE FROM dialog WHERE id=?", (rid,))
@@ -374,10 +383,17 @@ async def talk(bot, c, uid, msgs, who, new):
     await copy(bot, c, uid)
 
 
-def links(bot, keys, old):
-    """Посилання на моделі з фото й розмірами. Те, що вже давали в цій розмові, не повторюємо."""
-    out = [(T.PRODUCTS[k][0], f"https://t.me/{bot.username}?start={k}") for k in keys]
-    return [T.DM_LINK.format(name=n, url=u) for n, u in out if not re.search(re.escape(u) + r"(?!\w)", old)]
+async def photos(bot, c, uid, words, keys, key):
+    """Людина просила фото. Одна модель: усі її фото, кілька: по одному. Не вийшло: просимо власницю."""
+    files = [f for k in keys for f in (instagram.model_photos(k) if len(keys) == 1 else instagram.model_photos(k)[:1])][:3]
+    try:
+        if not files or not config.PUBLIC_URL:
+            raise DMError(T.DM_NO_PHOTO)
+        for i, f in enumerate(files):
+            remember(f"dm_sent:{c['id']}", await send(c["id"], "", f"{key}-f{i}", photo=f"{config.PUBLIC_URL}/foto/{os.path.basename(f)}"))
+        db.say_add(uid, "d_agent", T.DM_PHOTO.format(names=", ".join(T.PRODUCTS[k][0] for k in keys)))
+    except DMError as e:
+        await tell(bot, c, words, need=True, why=T.DM_PHOTO_FAIL.format(why=e))
 
 
 def cut(text, n):
@@ -387,13 +403,6 @@ def cut(text, n):
     part = text[:n]
     p = max(part.rfind(x) for x in (". ", "! ", "? ", "\n"))
     return part[:p + 1].strip() if p > n // 2 else part.rsplit(" ", 1)[0]
-
-
-def fit(text, rows):
-    while rows and len("\n".join(rows)) > MAX // 2:
-        rows = rows[:-1]
-    tail = "\n\n" + "\n".join(rows) if rows else ""
-    return cut(text, MAX - len(tail)) + tail
 
 
 # ================== власниці ==================
@@ -435,8 +444,7 @@ async def owner_answer(bot, msg, target):
     gone = time.time() - num(f"dm_in:{conv}")
     if gone > 7 * DAY:
         return await posts.say(bot, msg.chat_id, T.DM_WEEK)
-    text = msg.text if time.time() - num(f"dm_via:{conv}") < T.DM_QUIET * 3600 else T.DM_FROM_OWNER.format(text=msg.text)
-    parts = []
+    text, parts = msg.text, []
     while text:
         part = cut(text, MAX)
         parts.append(part)

@@ -171,16 +171,37 @@ async def reply_group(text, before, post="", quoted=""):
 HELLO = re.compile(r"\s*(?:добрий (?:день|вечір|ранок)|доброго (?:дня|ранку|вечора)|вітаю|привіт)[^\w]*", re.I)
 
 
-async def reply_direct(text, before):
-    """Direct в Instagram: ті самі поля, що й в особистих."""
-    return await reply_business(text, before, T.BRAIN_DIRECT)
+# Слова, яких у живій відповіді бути не має: обіцянку «уточню» програма додає сама, про себе говорить лише LIVE_BOT
+WAIT = re.compile(r"(?<!\w)(?:переда(?:м|ю|ла|мо)|уточн(?:ю|имо)|перевір(?:ю|имо)|запитаю|спитаю|хвилинк\w+)(?!\w)", re.I)
+SELF = re.compile(r"(?<!\w)(?:ШІ|AI|бот(?:а|ом|у|и)?|помічни\w+|штучн\w+|нейромереж\w*|автоматичн\w+)(?!\w)|(?<!\w)я\s+(?:(?:це|не|справді|звичайна|жива)\s+)*(?:Ольга|Оля|людина|жива)(?!\w)", re.I)
 
 
-async def reply_business(text, before, rules=""):
-    """Особисті повідомлення власниці: відповідь іде з її акаунта. Вітається агент сам, тому привітання Claude прибираємо."""
-    answer, keys, call, d = await _people(T.BRAIN_PEOPLE + "\n\n" + (rules or T.BRAIN_BUSINESS), {"нове повідомлення": text}, before, ("answer",))
-    cut = HELLO.sub("", answer, count=1) if HELLO.match(answer) else answer
-    return (cut[:1].upper() + cut[1:] if cut else answer), keys, call, d
+async def reply_live(text, before, rules):
+    """Direct і особисті власниці: коротко, як пише вона сама. Повертає (відповідь або "", [моделі], чи кликати власницю, поля)."""
+    answer, keys, call, d = await _people("\n\n".join((T.BRAIN_PEOPLE, T.BRAIN_LIVE, rules)), {"нове повідомлення": text}, before,
+                                          ("answer", "order", "photo", "bot"))
+    call = bool(call or d.get("order") or WAIT.search(answer))
+    if d.get("bot") and not answer and not d.get("to_owner"):
+        call = False
+    answer = HELLO.sub("", answer, count=1) if HELLO.match(answer) else answer
+    answer = re.sub(r"[^.!?\n]+[.!?❤✨🫶]*", lambda m: "" if WAIT.search(m[0]) or SELF.search(m[0]) else m[0], answer).strip()
+    if d.get("bot"):  # прямо спитали, чи це бот: завжди правда, тими самими словами
+        answer = (T.LIVE_BOT + " " + answer).strip()
+    return answer[:1].upper() + answer[1:], keys, call, d
+
+
+def quiet(d):
+    """Не про магазин: мовчимо."""
+    return not (d.get("answer") or d.get("to_owner") or d.get("order") or d.get("bot"))
+
+
+def hold(answer, d=None):
+    """Відповідь, коли далі пише власниця."""
+    return (answer + "\n\n" if answer else "") + (T.LIVE_ORDER if d and d.get("order") else T.LIVE_WAIT)
+
+
+def hello(text):
+    return (T.LIVE_HELLO if 5 <= datetime.now(config.TZ).hour < 18 else T.LIVE_HELLO_EVENING) + " " + text
 
 
 def with_passed(answer, full, short):
