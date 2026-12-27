@@ -388,6 +388,8 @@ async def talk(bot, c, uid, msgs, who, new):
     if own >= at(new[-1]) or (now - own < T.DM_QUIET * 3600 and own >= via):
         return  # власниця веде цю розмову в Instagram сама
     words = "\n".join(x for x in map(line, new) if x)
+    if brain.PRIVATE.search(words):  # під номером телефону Instagram додає свою картку: власниці вона не потрібна
+        words = re.sub(rf"(?m)^\({re.escape(T.DM_FILE)}\) ?\n?", "", words).strip()
     text = "\n".join((m.get("message") or "").strip() for m in new).strip()
     if not words:  # реакція або те, чого Instagram не показує
         return
