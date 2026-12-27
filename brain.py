@@ -179,7 +179,7 @@ SELF = re.compile(r"(?<!\w)(?:ШІ|AI|бот(?:а|ом|у|и)?|помічни\w+
 async def reply_live(text, before, rules):
     """Direct і особисті власниці: коротко, як пише вона сама. Повертає (відповідь або "", [моделі], чи кликати власницю, поля)."""
     answer, keys, call, d = await _people("\n\n".join((T.BRAIN_PEOPLE, T.BRAIN_LIVE, rules)), {"нове повідомлення": text}, before,
-                                          ("answer", "order", "photo", "bot", "like"))
+                                          ("answer", "order", "photo", "bot", "like") + (("form",) if rules == T.BRAIN_DIRECT else ()))
     if liked(d):  # розмову завершено: слів не треба
         return "", [], False, d
     call = bool(call or d.get("order") or WAIT.search(answer))
