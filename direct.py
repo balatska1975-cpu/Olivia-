@@ -11,6 +11,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 import httpx
 from telegram.error import BadRequest, TelegramError
@@ -129,6 +130,16 @@ async def send(conv, text, key, human=False, photo=""):
                 raise
             await asyncio.sleep(2)
     return [str(x) for x in d.get("messageIds") or [d.get("messageId")] if x]
+
+
+async def like(conv, mid):
+    """❤ під повідомленням людини. Не вийшло: не біда, розмова й так завершена."""
+    try:
+        await call("POST", f"/conversations/{conv}/messages/{quote(mid, safe='')}/reactions", {"emoji": "❤️"}, {"accountId": db.kv("dm_acc")},
+                   "dm-like-" + hashlib.sha1(mid.encode()).hexdigest())
+        return True
+    except DMError:
+        return False
 
 
 # ================== стан розмови ==================
@@ -360,6 +371,13 @@ async def talk(bot, c, uid, msgs, who, new):
     last = await read(conv, 10)
     if own_time(last, roles(conv, last)) >= at(new[-1]):  # поки Claude думав, власниця відповіла сама
         return
+    last_our = next((m.get("message") for m, w in zip(reversed(msgs), reversed(who)) if w == "agent" and m.get("message")), "")
+    if ai and not need and (brain.liked(d) or (answer and not d.get("photo") and "?" not in answer and _same(answer) == _same(brain.HELLO.sub("", last_our or "", count=1)))):
+        db.say_add(uid, "d_user", words[:brain.MAX_TEXT], ai=1)  # того самого вдруге не пишемо, ставимо ❤
+        db.log_ev(uid, "ai_q", "dm")
+        if await like(conv, new[-1]["id"]):
+            db.say_add(uid, "d_agent", T.DM_LIKED)
+        return await copy(bot, c, uid)
     if need:
         await tell(bot, c, words, need=True)
         quick = not answer and now - num(f"dm_said:{conv}") < 600  # «уточню» двічі поспіль не кажемо
