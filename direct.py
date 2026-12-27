@@ -341,6 +341,17 @@ def form_line(conv):
     return T.DM_CHOSE.format(what=esc("; ".join(T.PRODUCTS[k][0] + (f", розмір {s}" if s else "") for k, s in f[1].items() if k in T.PRODUCTS) or "?"), text=esc(f[2])) if f else ""
 
 
+def grid_of(keys):
+    """Розмірна сітка з опису моделі, як є: усі розміри, нічого не пропущено. Немає замірів: порожньо."""
+    found = {}
+    for k in keys:
+        m = re.search(r"<b>Розмірна сітка</b>\n(.*?)</blockquote>", T.PRODUCTS[k][1], re.S)
+        if m:
+            rows = m[1].replace("півобхват грудей", "груди").replace("півобхват стегон", "стегна").strip()
+            found.setdefault(rows, T.SIZES_OF.get(k) or f"«{T.PRODUCTS[k][0]}»")
+    return "\n\n".join(T.LIVE_SIZES.format(what=what) + "\n\n" + rows.replace("\n", "\n\n") for rows, what in list(found.items())[:2])
+
+
 # ================== розмова ==================
 
 def file_of(m):
@@ -390,7 +401,7 @@ async def talk(bot, c, uid, msgs, who, new):
         db.say_add(uid, "d_user", words[:brain.MAX_TEXT])
         return await copy(bot, c, uid)
     answer, keys, need, ai, d = "", [], True, False, {}
-    form, ask, picked = form_of(conv), False, {}
+    form, ask, picked, grid = form_of(conv), False, {}, ""
     if text and not any(file_of(m) for m in new) and len(words) <= brain.MAX_TEXT and not brain.PRIVATE.search(words) and brain.left_today(uid):
         first = msgs.index(new[0])
         before = [({"via": "owner", "share": "owner", "auto": "agent"}.get(w, w), line(m)) for m, w in zip(msgs[:first], who[:first]) if now - at(m) < DAY and line(m)][-8:]
@@ -405,6 +416,14 @@ async def talk(bot, c, uid, msgs, who, new):
                 return
         except brain.BrainError as e:  # людина збою не бачить: повідомлення йде власниці
             await brain.warn(bot, e)
+    if ai and d.get("sizes") and keys:
+        grid = grid_of(keys)
+        if grid:
+            answer = "" if re.search(r"\d\s*см|вище", answer) else answer  # сітку дає програма, свою Claude не пише
+            answer = "\n\n".join(x for x in (answer, grid, T.LIVE_SIZES_HALF + ("" if d.get("form") else " " + T.LIVE_SIZES_ASK)) if x)
+            need = bool(d.get("to_owner") or d.get("order"))
+        else:  # замірів цієї моделі в агента немає
+            answer, need = "", True
     if not ai and form and brain.PRIVATE.search(words):  # просили дані для відправки, і людина їх надіслала
         d = {"order": True}
     elif ai and (d.get("form") or (d.get("order") and not form and keys and not SHIP.search(words))):
@@ -422,7 +441,7 @@ async def talk(bot, c, uid, msgs, who, new):
     if own_time(last, roles(conv, last)) >= at(new[-1]):  # поки Claude думав, власниця відповіла сама
         return
     last_our = next((m.get("message") for m, w in zip(reversed(msgs), reversed(who)) if w == "agent" and m.get("message")), "")
-    if ai and not need and (brain.liked(d) or (answer and not d.get("photo") and "?" not in answer and _same(answer) == _same(brain.HELLO.sub("", last_our or "", count=1)))):
+    if ai and not need and not grid and (brain.liked(d) or (answer and not d.get("photo") and "?" not in answer and _same(answer) == _same(brain.HELLO.sub("", last_our or "", count=1)))):
         db.say_add(uid, "d_user", words[:brain.MAX_TEXT], ai=1)  # того самого вдруге не пишемо, ставимо ❤
         db.log_ev(uid, "ai_q", "dm")
         if await like(conv, new[-1]["id"]):
