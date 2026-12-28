@@ -13,6 +13,7 @@ from telegram.error import TelegramError
 from telegram.ext import MessageHandler, filters
 
 import config
+import crm
 import db
 import instagram
 import posts
@@ -191,6 +192,7 @@ def merge(path):
     db.init(path)
     posts.setup(path)
     instagram.setup(path)
+    crm.setup(path)
     now = int(time.time())
     with closing(sqlite3.connect(config.DB_PATH)) as live, db.conn(path) as c:
         live.row_factory = sqlite3.Row
@@ -208,6 +210,7 @@ def merge(path):
         c.execute("DELETE FROM igposts")
         for r in live.execute("SELECT * FROM igposts").fetchall():
             c.execute(f"INSERT INTO igposts ({', '.join(r.keys())}) VALUES ({','.join('?' * len(r))})", tuple(r))
+        crm.merge(live, c)
         # Пост, який після копії вже вийшов або скасований, лишається таким: удруге не публікуємо
         known = {(r["id"], r["created"]): dict(r) for r in live.execute("SELECT * FROM posts").fetchall()}
         for r in c.execute("SELECT id, created, status, at FROM posts").fetchall():
