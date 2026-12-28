@@ -2,7 +2,7 @@
 підписка на канал (за бажанням), звіт власниці о 9:00, «Агента оновлено».
 Пости в групи й канал за словом власниці: posts.py і ai.py. Відповіді людям і завдання власниці через Claude: brain.py. Питання в групі: group.py. Ранкові привітання: morning.py.
 Асистент в особистих власниці: assistant.py. Публікація в Instagram через Zernio: instagram.py. Відповіді в Direct: direct.py. Коментарі під постами: comments.py.
-Команди, меню, /admin і /stats: commands.py (список у T.COMMANDS). Копія бази: backup.py.
+Команди, меню, /admin і /stats: commands.py (список у T.COMMANDS). Копія бази: backup.py. Клієнти: crm.py.
 Запуск: python bot.py. Тексти в texts.py, налаштування в config.py, база в db.py.
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
 import asyncio
@@ -28,6 +28,7 @@ import brain
 import commands
 import comments
 import config
+import crm
 import db
 import direct
 import group
@@ -210,7 +211,7 @@ async def to_owner(context, msg, u, head, topic="", thank=False):
     for a in config.ADMIN_IDS:
         try:
             if not more:
-                m = await bot.send_message(a, head, parse_mode=HTML, reply_markup=kb([[(T.BTN_ANSWER, "ans")]]))
+                m = await bot.send_message(a, head, parse_mode=HTML, reply_markup=kb([[(T.BTN_ANSWER, "ans")], [(T.BTN_CARD, "cl:q")]]))
                 db.kv(f"q:{m.message_id}", u.id)
                 ok = ok or bool(text)
             if not text:
@@ -259,7 +260,7 @@ async def pass_to_owner(bot, u, rid):
     text, ok = T.ADMIN_QUESTION.format(who=who(u), uid=u.id, text=esc(row["text"]), before=before_text(u.id, rid)), False
     for a in config.ADMIN_IDS:
         try:
-            m = await bot.send_message(a, text, parse_mode=HTML, disable_web_page_preview=True, reply_markup=kb([[(T.BTN_ANSWER, "ans")]]))
+            m = await bot.send_message(a, text, parse_mode=HTML, disable_web_page_preview=True, reply_markup=kb([[(T.BTN_ANSWER, "ans")], [(T.BTN_CARD, "cl:q")]]))
             db.kv(f"q:{m.message_id}", u.id)
             ok = True
         except Exception as e:
@@ -301,6 +302,8 @@ async def talk(context, msg, u):
         text = text or T.AI_UNSURE
         if call:
             done = await pass_to_owner(bot, u, rid)
+            if keys and crm.BUYS.search(msg.text) and "?" not in msg.text:
+                crm.order(f"t:{u.id}", u.full_name, u.username or "", crm.tg_src(u.id), {keys[0]: ""} if len(keys) == 1 else {}, msg.text)
             text = brain.with_passed(text, T.AI_PASSED, T.AI_PASSED_SHORT) if done else text + "\n\n" + T.ERROR_USER
         db.say_add(u.id, "agent", text)
         rows = [[(T.PRODUCTS[k][0], f"prod:{k}")] for k in keys]
@@ -636,7 +639,7 @@ async def show_admin(chat_id, context, edit_msg=None):
     total, week, src = db.stats()
     sources = "\n".join(f"• {esc(src_name(s))}: {n}" for s, n in src) or "• поки нікого"
     text = T.ADMIN_MENU.format(total=total, week=week, sources=sources)
-    rows = [[(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")],
+    rows = [[(T.BTN_CLIENTS, "cl:menu")], [(T.BTN_BROADCAST, "bc"), (T.BTN_REPORT, "report")],
             [(T.BTN_NEW_POST, "pb:new")], [(T.BTN_IG, "ig:show"), (T.BTN_DM, "dm:show")], [(T.BTN_KM, "km:show")], [(T.BTN_MORNING, "mg:show")], [(T.BTN_GROUPS, "pb:groups"), (T.BTN_PLAN, "pb:plan")], [(T.BTN_STATS, "adm")]]
     if launch:
         rows = launch.admin_rows() + rows
@@ -676,6 +679,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if (data in ("products", "thermo", "list") or data.startswith("car:")) and state(uid).startswith("ask:order"):
         state(uid, "")  # пішла дивитись моделі: далі це вже не замовлення
+    if config.is_admin(uid) and state(uid).startswith("cl:"):
+        state(uid, "")  # чекали нотатку чи ім'я, а власниця натиснула іншу кнопку
     if launch and data.startswith("lc:"):
         await launch.on_callback(update, context, data)
     elif data == "home":
@@ -713,6 +718,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "ask_cancel":
         state(uid, "")
         await context.bot.send_message(chat_id, T.ASK_CANCELLED, reply_markup=kb_bottom(uid))
+    elif config.is_admin(uid) and data.startswith("cl:"):
+        to = await crm.on_callback(context.bot, uid, data, q.message.message_id)
+        if isinstance(to, str):
+            await answer_start(context.bot, uid, to)
     elif config.is_admin(uid) and data == "ans":
         await answer_start(context.bot, uid, q.message.message_id)
     elif config.is_admin(uid) and data == "ans_no":
@@ -853,6 +862,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await answer(context.bot, msg, target)
             return
 
+    if config.is_admin(uid) and text and await crm.on_text(context.bot, uid, text):  # нотатка, місто чи ім'я для картки клієнта
+        return
+
     st = state(uid)
     order = config.is_admin(uid) and st not in ("bc_wait", "bc_ready") and not st.startswith("ask") and (not st.startswith("ig") or st.endswith(":auto")) and bool(brain.TASK.match(text))
     if order:  # явне завдання («напиши пост про…») не стає ні відповіддю покупчині, ні правкою поста
@@ -903,6 +915,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ok, _ = await to_owner(context, msg, u, T.ADMIN_QUESTION, topic, thank=True)
         if ok:
             db.log_ev(uid, "question", topic)
+            key, words = topic.removeprefix("order:"), msg.text or msg.caption or ""
+            if topic == "order" or topic in T.PRODUCTS or key in T.PRODUCTS:  # решта тем (контакти тощо) це не про покупку
+                (crm.asked if topic in T.PRODUCTS else crm.order)(f"t:{uid}", u.full_name, u.username or "", crm.tg_src(uid), {key: ""} if key in T.PRODUCTS else {}, words)
         return
 
     # 5) Кодові слова продажів (воронки, тест) і службові повідомлення власниці, якщо підключено систему продажів
@@ -1042,6 +1057,7 @@ async def post_init(app: Application):
     db.init()
     posts.setup()
     instagram.setup()
+    crm.setup()
     await posts.after_restart(app.bot)
     if launch:
         launch.setup()

@@ -18,6 +18,7 @@ from telegram.error import BadRequest, TelegramError
 
 import brain
 import config
+import crm
 import db
 import instagram
 import posts
@@ -477,6 +478,9 @@ async def talk(bot, c, uid, msgs, who, new):
         if form and d.get("order"):
             db.kv(f"dm_form:{conv}", json.dumps([int(form[0]), picked or form[1], form[2], True]))
         await tell(bot, c, words, need=True)
+        if d.get("order"):
+            crm.order(f"d:{conv}", str(c.get("participantName") or c.get("participantUsername") or ""), str(c.get("participantUsername") or ""),
+                      T.CL_FROM_AD if db.kv(f"dm_ad:{conv}") else T.CL_FROM_DM, picked or (form[1] if form else {}) or chosen({}, keys, answer, text), words)
         quick = not answer and now - num(f"dm_said:{conv}") < 600  # «уточню» двічі поспіль не кажемо
         answer = "" if quick else brain.hold(answer, d)
         db.kv(f"dm_said:{conv}", int(now))
@@ -567,12 +571,13 @@ async def tell(bot, c, words, need=False, why=None):
     name = str(c.get("participantName") or c.get("participantUsername") or T.DM_NOBODY)
     text, ok = T.DM_QUESTION.format(who=person(c), text=esc(words[:3000]) + form_line(c["id"])) + (T.DM_NOT_SENT.format(why=why) if why else ""), False
     mark = hashlib.sha1((words + str(why or "")).encode()).hexdigest()
+    db.kv(f"dm_nick:{c['id']}", str(c.get("participantUsername") or "").lstrip("@"))  # для картки клієнта
     old = json.loads(db.kv(f"dm_told:{c['id']}") or '["", 0]')
     if old[0] == mark and time.time() - old[1] < 300:  # повтор після збою: друге таке саме не шлемо
         return True
     for a in config.ADMIN_IDS:
         try:
-            m = await posts.say(bot, a, text, posts.kb([[(T.BTN_ANSWER, "ans")]]))
+            m = await posts.say(bot, a, text, posts.kb([[(T.BTN_ANSWER, "ans")], [(T.BTN_CARD, "cl:q")]]))
             db.kv(f"q:{m.message_id}", f"d|{c['id']}|{name}")
             ok = True
         except TelegramError as e:
