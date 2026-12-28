@@ -21,7 +21,7 @@ esc, say, kb = posts.esc, posts.say, posts.kb
 PAGE = 8           # карток на сторінці списку
 WAIT = 900         # скільки секунд чекаємо текст (нотатку, місто, ім'я)
 FIELDS = ("name", "nick", "src", "items", "city", "status", "note", "hist", "seen", "ordered", "updated")
-OPEN = ("ask", "new")  # замовлення ще не відправлене: нове повідомлення доповнює його
+OPEN = ("ask", "new", "unk")  # замовлення ще не відправлене: нове повідомлення доповнює його
 
 
 # ================== база ==================
@@ -56,6 +56,13 @@ def add(key, name, nick="", src="", status="ask"):
     return by_key(key)
 
 
+def add_old(key, name, nick, src, items, city, status, at):
+    """Картка зі старої розмови. Дати ставимо тодішні, наявну картку не чіпаємо."""
+    with db.conn() as c:
+        c.execute("INSERT OR IGNORE INTO clients (key, name, nick, src, items, city, status, seen, ordered, created, updated) VALUES (?,?,?,?,?,?,?,1,?,?,?)",
+                  (key, name, nick, src, json.dumps(items, ensure_ascii=False), city, status, int(at) if status == "old" else 0, int(at), int(at)))
+
+
 def put(cid, **k):
     k["updated"] = int(time.time())
     assert set(k) <= set(FIELDS)
@@ -69,7 +76,8 @@ def delete(cid):
         c.execute("DELETE FROM clients WHERE id=?", (cid,))
 
 
-LISTS = {"new": "seen=0", "wait": "status='new'", "sent": "status='sent'", "ask": "status='ask'", "all": "1=1"}
+LISTS = {"new": "seen=0", "wait": "status='new'", "sent": "status='sent'", "ask": "status='ask'", "old": "status='old'", "unk": "status='unk'", "all": "1=1"}
+MAIN = ("ask", "new", "sent", "got", "lost")  # статуси, які можна поставити кнопкою
 
 
 def rows(kind):
@@ -208,13 +216,13 @@ def person(r):
 
 def card(r):
     out = [f"👤 {person(r)}", esc(r["src"]), "", f"🛍 {esc(things(r['items'])) or T.CL_NO_ITEMS}", f"📍 {esc(r['city']) or T.CL_NO_CITY}",
-           f"{T.CL_STATUS_IS} <b>{T.CL_STATUS[r['status']]}</b>" + (f" · {day(r['ordered'])}" if r["ordered"] else "")]
+           f"{T.CL_STATUS_IS} <b>{T.CL_STATUS[r['status']]}</b>" + (f" · {day(r['ordered'] or r['updated'])}" if r["ordered"] or r["status"] in ("ask", "unk") else "")]
     if r["note"]:
         out.append(f"📝 {esc(r['note'])}")
     if r["hist"]:
         out += ["", f"<b>{T.CL_HIST}</b>"] + [f"• {day(at)}: {esc(what) or T.CL_NO_ITEMS} ({T.CL_STATUS[s].lower()})" for at, what, s in r["hist"][-5:]]
     i = r["id"]
-    marks = [((T.CL_NOW if s == r["status"] else "") + name, f"cl:s:{i}:{s}") for s, name in T.CL_STATUS.items()]
+    marks = [((T.CL_NOW if s == r["status"] else "") + name, f"cl:s:{i}:{s}") for s, name in T.CL_STATUS.items() if s in MAIN]
     return "\n".join(out), kb([marks[:2], marks[2:4], marks[4:],
                                [(T.BTN_CL_ITEM, f"cl:e:{i}:r"), (T.BTN_CL_MORE, f"cl:e:{i}:a")],
                                [(T.BTN_CL_CITY, f"cl:y:{i}"), (T.BTN_CL_NOTE, f"cl:n:{i}")],
@@ -225,8 +233,9 @@ def card(r):
 def menu():
     n = {k: count(k) for k in LISTS}
     rows_ = [[(T.CL_LISTS[k].format(n=n[k]), f"cl:l:{k}:0")] for k in ("new", "wait")]
-    rows_ += [[(T.CL_LISTS[k].format(n=n[k]), f"cl:l:{k}:0") for k in ("sent", "ask")], [(T.CL_LISTS["all"].format(n=n["all"]), "cl:l:all:0"), (T.BTN_CL_FIND, "cl:find")],
-              [(T.BTN_CL_ADD, "cl:add")], [(T.BTN_CL_ADMIN, "adm")]]
+    rows_ += [[(T.CL_LISTS[k].format(n=n[k]), f"cl:l:{k}:0") for k in ("sent", "ask")], [(T.CL_LISTS["all"].format(n=n["all"]), "cl:l:all:0"), (T.BTN_CL_FIND, "cl:find")]]
+    rows_[3:3] = [[(T.CL_LISTS[k].format(n=n[k]), f"cl:l:{k}:0")] for k in ("old", "unk") if n[k]]
+    rows_ += [[(T.BTN_CL_ADD, "cl:add")], [(T.BTN_OC, "clh:count")], [(T.BTN_CL_ADMIN, "adm")]]
     return T.CL_MENU if n["all"] else T.CL_MENU_EMPTY, kb(rows_)
 
 
@@ -299,7 +308,7 @@ async def on_callback(bot, uid, data, mid):
     if not r:
         return await open_card(bot, uid, 0, mid)
     cid, back = r["id"], [(T.BTN_BACK, f"cl:c:{r['id']}")]
-    if act == "s" and p[3] in T.CL_STATUS:
+    if act == "s" and p[3] in MAIN:
         if p[3] != r["status"]:
             k = {"status": p[3], "seen": 1}
             if p[3] == "new" and not r["ordered"]:
