@@ -2,7 +2,7 @@
 підписка на канал (за бажанням), звіт власниці о 9:00, «Агента оновлено».
 Пости в групи й канал за словом власниці: posts.py і ai.py. Відповіді людям і завдання власниці через Claude: brain.py. Питання в групі: group.py. Ранкові привітання: morning.py.
 Асистент в особистих власниці: assistant.py. Публікація в Instagram через Zernio: instagram.py. Відповіді в Direct: direct.py. Коментарі під постами: comments.py.
-Команди, меню, /admin і /stats: commands.py (список у T.COMMANDS). Копія бази: backup.py. Клієнти: crm.py.
+Команди, меню, /admin і /stats: commands.py (список у T.COMMANDS). Копія бази: backup.py. Клієнти: crm.py, старі розмови: oldchats.py.
 Запуск: python bot.py. Тексти в texts.py, налаштування в config.py, база в db.py.
 Додаток продажів (launch.py + wfp.py + texts_launch.py) підключається сам, якщо ці файли є в папці."""
 import asyncio
@@ -34,6 +34,7 @@ import direct
 import group
 import instagram
 import morning
+import oldchats
 import posts
 import texts as T
 
@@ -718,6 +719,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "ask_cancel":
         state(uid, "")
         await context.bot.send_message(chat_id, T.ASK_CANCELLED, reply_markup=kb_bottom(uid))
+    elif config.is_admin(uid) and data.startswith("clh:"):
+        await oldchats.on_callback(context.bot, uid, data, q.message.message_id)
     elif config.is_admin(uid) and data.startswith("cl:"):
         to = await crm.on_callback(context.bot, uid, data, q.message.message_id)
         if isinstance(to, str):
@@ -1058,6 +1061,7 @@ async def post_init(app: Application):
     posts.setup()
     instagram.setup()
     crm.setup()
+    oldchats.setup()
     await posts.after_restart(app.bot)
     if launch:
         launch.setup()
@@ -1092,6 +1096,7 @@ def main():
     posts.add_handlers(app)
     instagram.add_handlers(app)
     direct.add_handlers(app)
+    oldchats.add_handlers(app)
     comments.add_handlers(app)
     group.add_handlers(app)
     morning.add_handlers(app)
