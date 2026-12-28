@@ -66,7 +66,7 @@ def kb_bottom(uid):
     rows = [[main_button()], [T.BTN_PRODUCTS, T.BTN_THERMO], [T.BTN_HELP, T.BTN_MAIN], [T.BTN_CONTACTS, T.BTN_SHARE]]
     if config.is_admin(uid):
         rows.append([T.BTN_ADMIN])
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, one_time_keyboard=True)  # ховається після натискання: інакше закриває фото
 
 
 def kb(rows):
@@ -503,7 +503,7 @@ async def show_card(chat_id, context, key, msg=None):
     n = keys.index(key) if key in keys else 0
     key, total = keys[n], len(keys)
     nav = [(T.CAR_PREV, f"car:{keys[n - 1]}"), (T.CAR_COUNT.format(n=n + 1, total=total), "noop"), (T.CAR_NEXT, f"car:{keys[(n + 1) % total]}")]
-    markup = kb([nav if total > 1 else [], [(T.BTN_CAR_MORE, f"prod:{key}")], [(T.BTN_CAR_BUY, f"buy:{key}")],
+    markup = kb([nav if total > 1 else [], [(T.BTN_CAR_MORE, f"prod:{key}"), (T.BTN_CAR_BUY, f"buy:{key}")],
                  [(T.BTN_CAR_LIST, "list"), (T.BTN_HOME, "home")]])
     media = T.PRODUCT_PHOTOS.get(key) or ""
     media = next((m for m in ([media] if isinstance(media, str) else media) if m.lower().endswith((".jpg", ".jpeg", ".png"))), "")
