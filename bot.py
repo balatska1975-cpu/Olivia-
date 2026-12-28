@@ -12,6 +12,7 @@ import os
 import time
 from collections import Counter
 from datetime import datetime, timedelta
+from urllib.parse import quote
 
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
                       ReplyKeyboardMarkup, ReplyParameters, Update)
@@ -50,17 +51,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # ================== клавіатури ==================
 
 def main_button():
-    return T.BTN_LAUNCH if launch else T.BTN_MAIN
+    return T.BTN_LAUNCH if launch else T.BTN_ORDER
 
 
 def menu_buttons():
-    b = [main_button(), T.BTN_MAIN, T.BTN_PRODUCTS, T.BTN_HELP, T.BTN_ASK_OLD, T.BTN_CABINET, T.BTN_CONTACTS, T.BTN_ADMIN]
+    b = [main_button(), T.BTN_ORDER, T.BTN_PRODUCTS, T.BTN_THERMO, T.BTN_HELP, T.BTN_MAIN, T.BTN_CONTACTS, T.BTN_SHARE, T.BTN_ADMIN,
+         T.BTN_MAIN_OLD, T.BTN_ASK_OLD, T.BTN_CABINET]  # останні три: зі старих меню
     return set(b)
 
 
 def kb_bottom(uid):
     """Нижнє меню: широка головна кнопка зверху, далі по 2 в ряд. Власниці ще «Керування»."""
-    rows = [[main_button()], [T.BTN_PRODUCTS, T.BTN_HELP], [T.BTN_CABINET, T.BTN_CONTACTS]]
+    rows = [[main_button()], [T.BTN_PRODUCTS, T.BTN_THERMO], [T.BTN_HELP, T.BTN_MAIN], [T.BTN_CONTACTS, T.BTN_SHARE]]
     if config.is_admin(uid):
         rows.append([T.BTN_ADMIN])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
@@ -471,7 +473,7 @@ async def show_about(chat_id, context, uid=0):
 
 async def show_products(chat_id, context, edit_msg=None, uid=0):
     db.log_ev(uid, "products")
-    rows = [[(name, f"prod:{key}")] for key, (name, _) in T.PRODUCTS.items()]
+    rows = [[(name, f"prod:{key}")] for key, (name, _) in T.PRODUCTS.items() if key not in T.THERMO]
     if launch:
         rows = launch.product_rows() + rows
     rows.append([(T.BTN_HOME, "home")])
@@ -484,9 +486,39 @@ async def show_products(chat_id, context, edit_msg=None, uid=0):
     await context.bot.send_message(chat_id, T.PRODUCTS_TITLE, parse_mode=HTML, reply_markup=kb(rows))
 
 
+def thermo_keys():
+    return [k for k in T.THERMO if k in T.PRODUCTS]
+
+
+async def show_thermo(chat_id, context, uid=0):
+    """Одна модель відкривається одразу, кілька списком."""
+    db.log_ev(uid, "thermo")
+    keys = thermo_keys()
+    if len(keys) == 1:
+        await show_product(chat_id, context, keys[0])
+        return
+    rows = [[(T.PRODUCTS[k][0], f"prod:{k}")] for k in keys] or [[(T.BTN_PRODUCTS, "products"), (T.BTN_WRITE_ME, "write:")]]
+    await context.bot.send_message(chat_id, T.THERMO_TITLE if keys else T.THERMO_EMPTY, parse_mode=HTML,
+                                   reply_markup=kb(rows + [[(T.BTN_HOME, "home")]]))
+
+
+async def show_order(chat_id, context, uid):
+    """«Замовити»: наступне повідомлення людини йде власниці з темою «Замовлення»."""
+    db.log_ev(uid, "order")
+    state(uid, "ask:order")
+    await context.bot.send_message(chat_id, T.ORDER, parse_mode=HTML, reply_markup=kb(
+        [[(T.BTN_PRODUCTS, "products"), (T.BTN_THERMO, "thermo")], [(T.BTN_CANCEL, "ask_cancel")]]))
+
+
+async def show_share(chat_id, context, uid):
+    db.log_ev(uid, "share")
+    link = f"https://t.me/share/url?url={quote(f'https://t.me/{context.bot.username}?start=friend', safe='')}&text={quote(T.SHARE_TEXT, safe='')}"
+    await context.bot.send_message(chat_id, T.SHARE, parse_mode=HTML, reply_markup=kb([[(T.BTN_SHARE_SEND, link)], [(T.BTN_HOME, "home")]]))
+
+
 async def show_product(chat_id, context, key, edit_msg=None):
     name, text = T.PRODUCTS[key]
-    markup = kb([[(T.BTN_WRITE_ME, f"write:{key}")], [(T.BTN_BACK, "products"), (T.BTN_HOME, "home")]])
+    markup = kb([[(T.BTN_WRITE_ME, f"write:{key}")], ([] if thermo_keys() == [key] else [(T.BTN_BACK, "thermo" if key in T.THERMO else "products")]) + [(T.BTN_HOME, "home")]])
     media = T.PRODUCT_PHOTOS.get(key)
     if isinstance(media, (list, tuple)):  # кілька фото: альбом, а під ним опис із кнопками
         if not await send_album(context.bot, chat_id, media) and media:
@@ -586,6 +618,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(chat_id, T.MENU_HINT, reply_markup=kb_bottom(uid))
     elif data == "about":
         await show_about(chat_id, context, uid)
+    elif data in ("products", "thermo") and state(uid) == "ask:order":  # пішла дивитись моделі: далі це вже не замовлення
+        state(uid, "")
+        await (show_products if data == "products" else show_thermo)(chat_id, context, uid=uid)
+    elif data == "thermo":
+        await show_thermo(chat_id, context, uid)
     elif data == "products":
         await show_products(chat_id, context, q.message, uid)
     elif data.startswith("prod:") and data[5:] not in T.PRODUCTS:  # кнопка зі старого повідомлення
@@ -716,7 +753,13 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if launch and text == T.BTN_LAUNCH:
             await launch.show_card(context.bot, chat_id, uid)
-        elif text == T.BTN_MAIN:
+        elif text == T.BTN_ORDER:
+            await show_order(chat_id, context, uid)
+        elif text == T.BTN_THERMO:
+            await show_thermo(chat_id, context, uid)
+        elif text == T.BTN_SHARE:
+            await show_share(chat_id, context, uid)
+        elif text in (T.BTN_MAIN, T.BTN_MAIN_OLD):
             await show_about(chat_id, context, uid)
         elif text == T.BTN_PRODUCTS:
             await show_products(chat_id, context, uid=uid)
