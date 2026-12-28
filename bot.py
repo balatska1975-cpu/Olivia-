@@ -9,6 +9,7 @@ import asyncio
 import html
 import logging
 import os
+import re
 import time
 from collections import Counter
 from datetime import datetime, timedelta
@@ -176,6 +177,8 @@ src_name = commands.src_name
 
 
 def topic_name(topic):
+    if topic.startswith("order:"):  # «Замовити цю» під фото в каруселі
+        return f"{T.TOPICS['order']}, {topic_name(topic[6:])}"
     title = launch.topic_title(topic) if launch else ""
     if title or topic in T.PRODUCTS:
         return title or T.PRODUCTS[topic][0]
@@ -471,9 +474,69 @@ async def show_about(chat_id, context, uid=0):
     await send(context.bot, chat_id, T.ABOUT, kb_nav(), T.PHOTOS.get("about"))
 
 
-async def show_products(chat_id, context, edit_msg=None, uid=0):
+def pajama_keys():
+    return [k for k in T.PRODUCTS if k not in T.THERMO]
+
+
+def card(key):
+    """Підпис у каруселі: назва, ціна й розміри з опису моделі."""
+    name, text = T.PRODUCTS[key]
+    price = re.search(r"<b>Ціна:</b>\s*(\d[\d ]*грн)", text)
+    sizes = re.search(r"<b>(?:У наявності|Розміри):</b>\s*([^\n<]+)", text)
+    line = [price.group(1)] if price else []
+    if sizes:
+        line.append(("розміри " if "," in sizes.group(1) else "розмір ") + sizes.group(1).strip())
+    return f"<b>{name}</b>\n" + " · ".join(line)
+
+
+async def show_products(chat_id, context, uid=0):
     db.log_ev(uid, "products")
-    rows = [[(name, f"prod:{key}")] for key, (name, _) in T.PRODUCTS.items() if key not in T.THERMO]
+    await show_card(chat_id, context, "")
+
+
+async def show_card(chat_id, context, key, msg=None):
+    """Карусель піжам: одне фото, стрілки міняють його на місці. Без msg або якщо змінити не вийшло, шле нове."""
+    keys = pajama_keys()
+    if not keys:
+        await context.bot.send_message(chat_id, T.CAR_EMPTY, reply_markup=kb([[(T.BTN_WRITE_ME, "write:")], [(T.BTN_HOME, "home")]]))
+        return
+    n = keys.index(key) if key in keys else 0
+    key, total = keys[n], len(keys)
+    nav = [(T.CAR_PREV, f"car:{keys[n - 1]}"), (T.CAR_COUNT.format(n=n + 1, total=total), "noop"), (T.CAR_NEXT, f"car:{keys[(n + 1) % total]}")]
+    markup = kb([nav if total > 1 else [], [(T.BTN_CAR_MORE, f"prod:{key}")], [(T.BTN_CAR_BUY, f"buy:{key}")],
+                 [(T.BTN_CAR_LIST, "list"), (T.BTN_HOME, "home")]])
+    media = T.PRODUCT_PHOTOS.get(key) or ""
+    media = next((m for m in ([media] if isinstance(media, str) else media) if m.lower().endswith((".jpg", ".jpeg", ".png"))), "")
+    path = media_path(media)
+    if msg and getattr(msg, "photo", None) and path:
+        fid_key = f"fid:{media}:{int(os.path.getmtime(path))}"
+        fid = db.kv(fid_key)
+        f = None if fid else open(path, "rb")
+        try:
+            m = await msg.edit_media(InputMediaPhoto(fid or f, caption=card(key), parse_mode=HTML), reply_markup=markup)
+            if not fid and getattr(m, "photo", None):
+                db.kv(fid_key, m.photo[-1].file_id)
+            return
+        except Exception as e:
+            if "not modified" in str(e).lower():  # двічі натиснула ту саму стрілку
+                return
+            log.warning("carousel %s: %s", key, e)
+        finally:
+            if f:
+                f.close()
+    await send(context.bot, chat_id, card(key), markup, media)
+
+
+async def buy_start(chat_id, context, uid, key):
+    """«Замовити цю»: наступне повідомлення йде власниці з темою «Замовлення, модель»."""
+    db.log_ev(uid, "order")
+    state(uid, f"ask:order:{key}")
+    await context.bot.send_message(chat_id, T.ORDER_ONE.format(name=T.PRODUCTS[key][0]), parse_mode=HTML,
+                                   reply_markup=kb([[(T.BTN_CANCEL, "ask_cancel")]]))
+
+
+async def show_list(chat_id, context, edit_msg=None):
+    rows = [[(name, f"prod:{key}")] for key, (name, _) in T.PRODUCTS.items() if key not in T.THERMO] + [[(T.BTN_CAR_OPEN, "products")]]
     if launch:
         rows = launch.product_rows() + rows
     rows.append([(T.BTN_HOME, "home")])
@@ -518,7 +581,7 @@ async def show_share(chat_id, context, uid):
 
 async def show_product(chat_id, context, key, edit_msg=None):
     name, text = T.PRODUCTS[key]
-    markup = kb([[(T.BTN_WRITE_ME, f"write:{key}")], ([] if thermo_keys() == [key] else [(T.BTN_BACK, "thermo" if key in T.THERMO else "products")]) + [(T.BTN_HOME, "home")]])
+    markup = kb([[(T.BTN_WRITE_ME, f"write:{key}")], ([] if thermo_keys() == [key] else [(T.BTN_BACK, "thermo" if key in T.THERMO else f"car:{key}")]) + [(T.BTN_HOME, "home")]])
     media = T.PRODUCT_PHOTOS.get(key)
     if isinstance(media, (list, tuple)):  # кілька фото: альбом, а під ним опис із кнопками
         if not await send_album(context.bot, chat_id, media) and media:
@@ -611,6 +674,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not config.is_admin(uid) and not await gate_ok(context.bot, chat_id, uid):
         return
+    if (data in ("products", "thermo", "list") or data.startswith("car:")) and state(uid).startswith("ask:order"):
+        state(uid, "")  # пішла дивитись моделі: далі це вже не замовлення
     if launch and data.startswith("lc:"):
         await launch.on_callback(update, context, data)
     elif data == "home":
@@ -618,13 +683,21 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(chat_id, T.MENU_HINT, reply_markup=kb_bottom(uid))
     elif data == "about":
         await show_about(chat_id, context, uid)
-    elif data in ("products", "thermo") and state(uid) == "ask:order":  # пішла дивитись моделі: далі це вже не замовлення
-        state(uid, "")
-        await (show_products if data == "products" else show_thermo)(chat_id, context, uid=uid)
+    elif data == "noop":  # лічильник «1 з 15»
+        return
     elif data == "thermo":
         await show_thermo(chat_id, context, uid)
     elif data == "products":
-        await show_products(chat_id, context, q.message, uid)
+        await show_products(chat_id, context, uid)
+    elif data == "list":
+        await show_list(chat_id, context, q.message)
+    elif data.startswith("car:"):
+        await show_card(chat_id, context, data[4:], q.message)
+    elif data.startswith("buy:") and data[4:] in T.PRODUCTS:
+        await buy_start(chat_id, context, uid, data[4:])
+    elif data.startswith("buy:"):  # модель уже продано, а повідомлення старе
+        await context.bot.send_message(chat_id, T.PRODUCT_GONE)
+        await show_products(chat_id, context, uid=uid)
     elif data.startswith("prod:") and data[5:] not in T.PRODUCTS:  # кнопка зі старого повідомлення
         await context.bot.send_message(chat_id, T.PRODUCT_GONE)
         await show_products(chat_id, context, uid=uid)
