@@ -568,7 +568,8 @@ async def talk(bot, c, uid, msgs, who, new):
         grid = grid_of(keys)
         if grid:
             answer = "" if re.search(r"\d\s*см|вище", answer) else answer  # сітку дає програма, свою Claude не пише
-            answer = "\n\n".join(x for x in (answer, grid, T.LIVE_SIZES_HALF + ("" if d.get("form") else " " + T.LIVE_SIZES_ASK)) if x)
+            half = T.LIVE_SIZES_HALF if "груди" in grid else ""  # у trio_lucky заміри повними обхватами
+            answer = "\n\n".join(x for x in (answer, grid, " ".join(x for x in (half, "" if d.get("form") else T.LIVE_SIZES_ASK) if x)) if x)
             need = bool(d.get("to_owner") or d.get("order"))
         else:  # замірів цієї моделі в агента немає
             answer, need = "", True
