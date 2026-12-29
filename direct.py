@@ -1,6 +1,7 @@
 """Відповіді в Direct Instagram через Zernio (API v2). Думає Claude (brain.py), ключ той самий: ZERNIO_API_KEY.
 Агент сам питає Zernio, що нового, кожні EVERY секунд: окрема адреса для вхідних повідомлень не потрібна.
-Правила: лише нові повідомлення після ввімкнення; якщо власниця відповіла в Instagram сама, мовчимо T.DM_QUIET годин;
+Правила: відповідаємо самі лише новим людям. Розмова була раніше або власниця хоч раз написала сама: мовчимо без обмеження в часі,
+питаємо її кнопками (shut), дозвіл діє на одну розмову, поки вона туди не напише (may);
 замовлення, файли, телефони й невідоме йдуть власниці з кнопкою ➕, її відповідь повертається людині в Direct.
 Instagram дозволяє агентові писати 24 години після останнього повідомлення людини, власниці особисто 7 днів."""
 import asyncio
@@ -36,7 +37,9 @@ DAY = 86400
 WHO = {"d_user": "user", "d_agent": "agent", "d_owner": "owner"}
 PHOTO = re.compile(r"(?<!\w)(?:фото\w*|фотк\w*|світлин\w*)(?!\w)", re.I)
 LAUGH, SAD = re.compile("[😂🤣😮😯😲😆😄😁😹]"), re.compile("[😢😭😡🤬👎🤮😠💔]")
-_tries, _wait = {}, [0.0]
+PAST = 14 * DAY       # стільки попередньої розмови бачить Claude
+READ = 30             # скільки останніх повідомлень розмови читаємо
+_tries, _wait, _locks = {}, [0.0], {}
 
 
 class DMError(Exception):
@@ -114,7 +117,7 @@ async def check():
         return T.DM_CHECK_BAD.format(why=e)
 
 
-async def read(conv, limit=30):
+async def read(conv, limit=READ):
     """Останні повідомлення розмови, від старіших до новіших."""
     d = await call("GET", f"/conversations/{conv}/messages", params={"accountId": db.kv("dm_acc"), "sort": "sent-desc", "limit": limit})
     out = [m for m in d.get("data") or [] if m.get("id") and not m.get("isDeleted")]
@@ -185,7 +188,7 @@ def roles(conv, msgs):
     """Хто написав кожне повідомлення: user, agent, owner (сама в Instagram), via (власниця через агента), auto (автовідповідь),
     share (власниця поширила пост чи фото без слів людині, яка добу не писала: це не розмова)."""
     uid, sent, via = uid_of(conv), set(load(f"dm_sent:{conv}")) | set(load("dm_private")), set(load(f"dm_via_ids:{conv}"))
-    texts = {_same(t) for _, t in db.talk(uid, ("d_agent",), n=30, hours=72)} | {_same(f"{h} {t}") for h in (T.LIVE_HELLO, T.LIVE_HELLO_EVENING) for t in (T.KM_DM_SIZE, T.KM_DM_ORDER, T.KM_DM_PHOTO)}  # якщо номер повідомлення не дійшов до нас
+    texts = {_same(t) for _, t in db.talk(uid, ("d_agent",), n=100, hours=30 * 24)} | {_same(f"{h} {t}") for h in (T.LIVE_HELLO, T.LIVE_HELLO_EVENING) for t in (T.KM_DM_SIZE, T.KM_DM_ORDER, T.KM_DM_PHOTO)}  # якщо номер повідомлення не дійшов до нас
     out, last_in, last_our = [], 0, 0
     for m in msgs:
         if m.get("direction") == "incoming":
@@ -203,12 +206,102 @@ def roles(conv, msgs):
             elif not words and at(m) - last_in > DAY:
                 out.append("share")
             else:
-                out.append("auto" if last_in and at(m) - last_in <= AUTO else "owner")
+                out.append("auto" if last_in and at(m) - last_in <= AUTO and "owner" not in out else "owner")  # уже писала сама: це знову вона
     return out
 
 
 def own_time(msgs, who):
     return max([at(m) for m, w in zip(msgs, who) if w == "owner"], default=0)
+
+
+# ================== чи можна агентові в цю розмову ==================
+
+def nick_of(c):
+    return str(c.get("participantUsername") or "").lstrip("@").lower()
+
+
+def was_before(conv, msgs):
+    """Чи була ця розмова до нового правила. Є сумнів: вважаємо, що була."""
+    if len(msgs) >= READ or any(at(m) < num("dm_rule") for m in msgs) or load(f"dm_seen:{conv}") or crm.by_key(f"d:{conv}"):
+        return True
+    with db.conn() as x:
+        return bool(x.execute("SELECT 1 FROM oldchats WHERE conv=?", (conv,)).fetchone())
+
+
+def may(c, msgs, who):
+    """Чи може агент відповідати сам: людина нова й власниця їй не писала, або власниця дозволила і відтоді сама не писала."""
+    conv = c["id"]
+    hand = max([at(m) for m, w in zip(msgs, who) if w in ("owner", "share")] + [num(f"dm_via:{conv}"), num(f"dm_hand:{conv}")])
+    if hand > num(f"dm_hand:{conv}"):
+        db.kv(f"dm_hand:{conv}", int(hand))
+    if not db.kv(f"dm_who:{conv}"):
+        db.kv(f"dm_who:{conv}", "old" if hand or was_before(conv, msgs) else "new")
+    ok = num(f"dm_ok:{conv}")
+    good = ok > hand if ok else db.kv(f"dm_who:{conv}") == "new" and not hand
+    if nick_of(c):
+        db.kv(f"dm_shut:{nick_of(c)}", "0" if good else "1")
+    return good
+
+
+def shut_nick(nick):
+    """Те саме за ніком, коли розмови під рукою немає (коментарі): чи веде власниця переписку з цією людиною."""
+    nick = nick.lstrip("@").lower()
+    known = db.kv(f"dm_shut:{nick}")
+    if known:
+        return known == "1"
+    with db.conn() as x:
+        return any(x.execute(f"SELECT 1 FROM {t} WHERE lower(nick)=?", (nick,)).fetchone() for t in ("oldchats", "clients"))
+
+
+async def shut(bot, c, msgs, who, new):
+    """Розмову веде власниця: людині нічого не пишемо, власницю питаємо кнопками. Текст не зберігаємо."""
+    conv, now, own, via = c["id"], time.time(), own_time(msgs, who), num(f"dm_via:{c['id']}")
+    words = "\n".join(x for x in map(line, new) if x)
+    if not words or max(own, via) >= at(new[-1]) or emoji_only(new):
+        return
+    if (now - own < T.DM_QUIET * 3600 and own >= via) or now - num(f"dm_no:{conv}") < T.DM_QUIET * 3600:
+        return  # саме зараз переписується сама: не відволікаємо
+    old = json.loads(db.kv(f"dm_hold:{conv}") or "{}")
+    ids = [i for i in old.get("ids", []) if i not in [m["id"] for m in new]] + [m["id"] for m in new]
+    db.kv(f"dm_hold:{conv}", json.dumps({"ids": ids[-20:], "at": int(at(new[-1])),
+                                         "c": {k: c.get(k) for k in ("id", "participantName", "participantUsername")}}))
+    await tell(bot, c, words, need=True, choose=True)
+
+
+async def decide(bot, uid, yes, mid):
+    """Кнопки «Дозволити боту» і «Відповім сама» під повідомленням із закритої розмови."""
+    target = str(db.kv(f"q:{mid}") or "")
+    if not target.startswith("d|"):
+        return await posts.say(bot, uid, T.ANSWER_LOST)
+    _, conv, name = target.split("|", 2)
+    try:
+        await bot.edit_message_reply_markup(uid, mid, reply_markup=posts.kb([
+            [(T.BTN_GATE_NO, "gd:no") if yes else (T.BTN_GATE_YES, "gd:yes")], [(T.BTN_ANSWER, "ans")], [(T.BTN_CARD, "cl:q")]]))
+    except TelegramError as e:
+        log.info("gate buttons: %s", e)
+    now = int(time.time())
+    if not yes:
+        db.kv(f"dm_ok:{conv}", "")
+        db.kv(f"dm_who:{conv}", "old")
+        db.kv(f"dm_no:{conv}", now)
+        return await posts.say(bot, uid, T.GATE_SELF.format(name=esc(name)))
+    db.kv(f"dm_ok:{conv}", now)
+    db.kv(f"dm_no:{conv}", "")
+    await posts.say(bot, uid, T.GATE_ALLOWED.format(name=esc(name)) + ("" if is_on() else "\n\n" + T.DM_IS_OFF))
+    if not is_on():
+        return
+    async with _locks.setdefault(conv, asyncio.Lock()):
+        hold = json.loads(db.kv(f"dm_hold:{conv}") or "{}")
+        db.kv(f"dm_hold:{conv}", "")
+        if not hold or now - hold["at"] > LATE:  # на давнє сам не відповідає, чекає наступного
+            return
+        db.kv(f"dm_seen:{conv}", json.dumps([i for i in load(f"dm_seen:{conv}") if i not in hold["ids"]]))
+        try:
+            await _handle(bot, hold["c"])
+        except Exception as e:
+            log.exception("gate")
+            remember(f"dm_seen:{conv}", hold["ids"])
+            await posts.say(bot, uid, T.GATE_FAIL.format(name=esc(name), why=e if isinstance(e, DMError) else esc(type(e).__name__)))
 
 
 # ================== увімкнення ==================
@@ -238,6 +331,8 @@ async def switch(bot, uid, act):
 # ================== перевірка нового ==================
 
 async def job(context):
+    if not num("dm_rule"):
+        db.kv("dm_rule", int(time.time()))  # усе, що було до цієї миті, це давні розмови
     if not is_on() or time.time() < _wait[0]:
         return
     try:
@@ -390,7 +485,30 @@ def line(m):
     return " ".join(x for x in (f"({note})" if note else "", (m.get("message") or "").strip()) if x)
 
 
+def emoji_only(new):
+    """Реакція на сторіс самими смайликами."""
+    text = "".join(m.get("message") or "" for m in new).strip()
+    return all(m.get("storyReply") and not file_of(m) for m in new) and bool(text) and not re.search(r"\w", text)
+
+
+def past(msgs, who, now):
+    """Попередня розмова для Claude. Давніші за добу дані для відправки не показуємо."""
+    out = []
+    for m, w in zip(msgs, who):
+        x = line(m)
+        if x and now - at(m) < PAST:
+            if w == "user" and now - at(m) > DAY and SHIP.search(x):
+                x = T.OC_HIDDEN
+            out.append(({"via": "owner", "share": "owner", "auto": "agent"}.get(w, w), x))
+    return out[-16:]
+
+
 async def handle(bot, c):
+    async with _locks.setdefault(c["id"], asyncio.Lock()):
+        await _handle(bot, c)
+
+
+async def _handle(bot, c):
     conv = c["id"]
     uid, start, seen = uid_of(conv), num("dm_from"), set(load(f"dm_seen:{conv}"))
     msgs = await read(conv)
@@ -403,15 +521,18 @@ async def handle(bot, c):
     for m, w in fresh:  # що власниця написала сама, видно в копії розмови
         if w == "owner" and known and m.get("message"):
             db.say_add(uid, "d_owner", m["message"][:brain.MAX_TEXT])
-    if new:
+    allowed = bool(fresh) and may(c, msgs, who)  # до запису dm_seen: перша зустріч вирішує, чи людина нова
+    if new and allowed:
         await talk(bot, c, uid, msgs, who, new)
+    elif new:
+        await shut(bot, c, msgs, who, new)
     remember(f"dm_seen:{conv}", [m["id"] for m, _ in fresh])
 
 
 async def talk(bot, c, uid, msgs, who, new):
     conv, now, own, via = c["id"], time.time(), own_time(msgs, who), num(f"dm_via:{c['id']}")
-    if own >= at(new[-1]) or (now - own < T.DM_QUIET * 3600 and own >= via):
-        return  # власниця веде цю розмову в Instagram сама
+    if max(own, via) >= at(new[-1]):
+        return  # власниця вже відповіла сама
     words = "\n".join(x for x in map(line, new) if x)
     if brain.PRIVATE.search(words):  # під номером телефону Instagram додає свою картку: власниці вона не потрібна
         words = re.sub(rf"(?m)^\({re.escape(T.DM_FILE)}\) ?\n?", "", words).strip()
@@ -419,19 +540,19 @@ async def talk(bot, c, uid, msgs, who, new):
     if not words:  # реакція або те, чого Instagram не показує
         return
     key = "dm-" + hashlib.sha1(new[-1]["id"].encode()).hexdigest()
-    if all(m.get("storyReply") and not file_of(m) for m in new) and text and not re.search(r"\w", text):
-        if now - via >= T.DM_QUIET * 3600 and now - at(new[-1]) <= LATE:
+    if emoji_only(new):
+        if now - at(new[-1]) <= LATE:
             await story(bot, c, uid, words, text, new[-1]["id"], key)
         return
-    if now - via < T.DM_QUIET * 3600 or now - at(new[-1]) > LATE or all(m.get("isStoryMention") for m in new):
-        await tell(bot, c, words, need=True)  # відповідь Ользі, давнє або згадка в сторіс: людині нічого не пишемо
+    if now - at(new[-1]) > LATE or all(m.get("isStoryMention") for m in new):
+        await tell(bot, c, words, need=True)  # давнє або згадка в сторіс: людині нічого не пишемо
         db.say_add(uid, "d_user", words[:brain.MAX_TEXT])
         return await copy(bot, c, uid)
     answer, keys, need, ai, d = "", [], True, False, {}
     form, ask, picked, grid = form_of(conv), False, {}, ""
     if text and not any(file_of(m) for m in new) and len(words) <= brain.MAX_TEXT and not brain.PRIVATE.search(words) and brain.left_today(uid):
         first = msgs.index(new[0])
-        before = [({"via": "owner", "share": "owner", "auto": "agent"}.get(w, w), line(m)) for m, w in zip(msgs[:first], who[:first]) if now - at(m) < DAY and line(m)][-8:]
+        before = past(msgs[:first], who[:first], now)
         note = json.loads(db.kv(f"dm_note:{str(c.get('participantUsername') or '').lstrip('@').lower()}") or '[0, ""]')
         if now - note[0] < 7 * DAY:  # розмова почалась із коментаря під постом
             before = [("user", note[1])] + before
@@ -465,7 +586,7 @@ async def talk(bot, c, uid, msgs, who, new):
                 await tell(bot, c, words, need=True)
                 answer += "\n\n" + T.LIVE_FORM_ASK
     last = await read(conv, 10)
-    if own_time(last, roles(conv, last)) >= at(new[-1]):  # поки Claude думав, власниця відповіла сама
+    if max(own_time(last, roles(conv, last)), num(f"dm_via:{conv}")) >= at(new[-1]) or num(f"dm_no:{conv}") >= int(now):  # поки Claude думав, власниця відповіла сама
         return
     last_our = next((m.get("message") for m, w in zip(reversed(msgs), reversed(who)) if w == "agent" and m.get("message")), "")
     if ai and not need and not grid and (brain.liked(d) or (answer and not d.get("photo") and "?" not in answer and _same(answer) == _same(brain.HELLO.sub("", last_our or "", count=1)))):
@@ -566,10 +687,10 @@ def person(c):
     return f"<a href=\"https://www.instagram.com/{esc(nick)}\">{name}</a> (@{esc(nick)})" if nick else f"<b>{name}</b>"
 
 
-async def tell(bot, c, words, need=False, why=None):
-    """Питання власниці з кнопкою ➕. need: якщо не дійшло нікому, спробуємо все спочатку."""
+async def tell(bot, c, words, need=False, why=None, choose=False):
+    """Питання власниці з кнопкою ➕. need: якщо не дійшло нікому, спробуємо все спочатку. choose: чи пускати агента в розмову."""
     name = str(c.get("participantName") or c.get("participantUsername") or T.DM_NOBODY)
-    text, ok = T.DM_QUESTION.format(who=person(c), text=esc(words[:3000]) + form_line(c["id"])) + (T.DM_NOT_SENT.format(why=why) if why else ""), False
+    text, ok = (T.DM_ASK if choose else T.DM_QUESTION).format(who=person(c), text=esc(words[:3000]) + form_line(c["id"])) + (T.DM_NOT_SENT.format(why=why) if why else ""), False
     mark = hashlib.sha1((words + str(why or "")).encode()).hexdigest()
     db.kv(f"dm_nick:{c['id']}", str(c.get("participantUsername") or "").lstrip("@"))  # для картки клієнта
     old = json.loads(db.kv(f"dm_told:{c['id']}") or '["", 0]')
@@ -577,7 +698,7 @@ async def tell(bot, c, words, need=False, why=None):
         return True
     for a in config.ADMIN_IDS:
         try:
-            m = await posts.say(bot, a, text, posts.kb([[(T.BTN_ANSWER, "ans")], [(T.BTN_CARD, "cl:q")]]))
+            m = await posts.say(bot, a, text, posts.kb(([[(T.BTN_GATE_YES, "gd:yes")], [(T.BTN_GATE_NO, "gd:no")]] if choose else []) + [[(T.BTN_ANSWER, "ans")], [(T.BTN_CARD, "cl:q")]]))
             db.kv(f"q:{m.message_id}", f"d|{c['id']}|{name}")
             ok = True
         except TelegramError as e:

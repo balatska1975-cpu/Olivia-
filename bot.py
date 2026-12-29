@@ -741,6 +741,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if data != "dm:show":
             await posts._no_buttons(context.bot, uid, q.message.message_id)
         await direct.switch(context.bot, uid, data[3:])
+    elif config.is_admin(uid) and data in ("gd:yes", "gd:no"):  # Direct: чи пускати агента в розмову
+        context.application.create_task(direct.decide(context.bot, uid, data == "gd:yes", q.message.message_id), update=update)
+    elif config.is_admin(uid) and data in ("ga:yes", "ga:no"):  # те саме в особистих власниці
+        context.application.create_task(assistant.decide(context.bot, uid, data == "ga:yes", q.message.message_id), update=update)
     elif config.is_admin(uid) and data.startswith("mg:"):
         await morning.on_callback(context, uid, data)
     elif config.is_admin(uid) and data.startswith("ig:"):
