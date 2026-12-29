@@ -368,6 +368,8 @@ async def thanks(top, c, uid, to):
 
 async def to_direct(bot, post, top, c, to, d):
     """Пишемо в Direct і кажемо про це під постом. Не вийшло написати: кличемо власницю, під постом нічого не обіцяємо."""
+    if direct.shut_nick(name_of(c)):  # з цією людиною власниця переписується сама
+        return await tell(bot, post, top, c)
     text = T.KM_DM_ORDER if d.get("order") and d.get("sized") else T.KM_DM_PHOTO if d.get("photo") and not d.get("order") else T.KM_DM_SIZE
     try:
         await private(c["id"], brain.hello(text))

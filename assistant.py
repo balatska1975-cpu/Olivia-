@@ -1,5 +1,6 @@
 """Асистент в особистих повідомленнях власниці (Telegram Business → Чат-боти). Відповідає через Claude (brain.py) з її акаунта.
-Правила: лише про магазин; якщо власниця сама писала в чаті, мовчить T.BIZ_QUIET годин; замовлення й складне передає їй.
+Правила: лише про магазин; відповідає тільки в чатах, де власниця натиснула «Дозволити боту», і доки вона туди не напише сама
+(переписку до підключення Telegram не показує, тому нову людину від знайомої не відрізнити: питаємо); замовлення й складне передає їй.
 Працює тільки для акаунта власниці (ADMIN_ID): чуже підключення агента до свого Telegram ігнорується."""
 import asyncio
 import json
@@ -21,7 +22,8 @@ log = logging.getLogger("agent.assistant")
 esc = posts.esc
 SERVICE = {777000, 42777}  # службові чати Telegram: там коди для входу, їх не читаємо й нікуди не передаємо
 ROLES = {"b_user": "user", "b_agent": "agent", "b_owner": "owner"}
-_talks = {}
+_talks, _held = {}, {}  # _held: останні повідомлення з чатів без дозволу, лише в пам'яті: особисте в базу не пишемо
+PAST = 14 * 24         # годин попередньої розмови бачить Claude
 
 
 # Новіший Telegram може прислати підключення без поля can_reply, а бібліотека 21.6 його вимагає
@@ -98,17 +100,68 @@ async def on_business(update, context):
     who, chat = msg.from_user, msg.chat.id
     if who and who.id == conn["user"]:  # пише сама власниця: далі мовчимо
         if not msg.is_from_offline:  # автопривітання й заплановані повідомлення не рахуються
+            if may(chat):
+                db.kv(f"as_ask:{chat}", "")  # дозвіл закінчився: наступного разу спитаємо знову
             db.kv(f"as_own:{chat}", int(time.time()))
-            if msg.text and db.talk(chat, ("b_agent",), n=1):
+            _held.pop(chat, None)
+            if msg.text and db.talk(chat, ("b_agent",), n=1, hours=PAST):
                 db.say_add(chat, "b_owner", msg.text[:brain.MAX_TEXT])
         return
-    if not is_on() or not who or who.is_bot or chat == conn["user"] or quiet(chat):
+    if not is_on() or not who or who.is_bot or chat == conn["user"]:
         return
+    if not may(chat):
+        return await ask(context.bot, msg, conn["user"])
     context.application.create_task(respond(context.bot, msg, conn["user"]), update=update)
 
 
-def quiet(chat):
-    return time.time() - int(db.kv(f"as_own:{chat}") or 0) < T.BIZ_QUIET * 3600
+def num(key):
+    return int(db.kv(key) or 0)
+
+
+def may(chat):
+    """Власниця дозволила і відтоді сама в чат не писала."""
+    return num(f"as_ok:{chat}") > num(f"as_own:{chat}")
+
+
+async def ask(bot, msg, owner):
+    """Один раз на чат питає, чи можна відповідати. Людині нічого не пише."""
+    chat = msg.chat.id
+    file, words = kind_of(msg), msg.text or msg.caption or ""
+    if not msg.text and not file:
+        return
+    _held[chat] = (_held.get(chat) or [])[-4:] + [msg]
+    if time.time() - num(f"as_own:{chat}") < T.BIZ_QUIET * 3600 or db.kv(f"as_ask:{chat}"):
+        return
+    try:
+        m = await posts.say(bot, owner, T.BIZ_ASK.format(who=person(msg.chat), text=esc(((f"({file}) " if file else "") + words)[:3000])),
+                            posts.kb([[(T.BTN_GATE_YES, "ga:yes")], [(T.BTN_GATE_NO, "ga:no")]]))
+    except TelegramError as e:
+        return log.warning("ask: %s", e)
+    db.kv(f"as_ask:{chat}", "1")
+    db.kv(f"as_card:{m.message_id}", json.dumps([chat, msg.chat.full_name or msg.chat.username or str(chat)]))
+
+
+async def decide(bot, uid, yes, mid):
+    card = json.loads(db.kv(f"as_card:{mid}") or "null")
+    if not card:
+        return await posts.say(bot, uid, T.ANSWER_LOST)
+    chat, name = card
+    try:
+        await bot.edit_message_reply_markup(uid, mid, reply_markup=posts.kb([[(T.BTN_GATE_NO, "ga:no") if yes else (T.BTN_GATE_YES, "ga:yes")]]))
+    except TelegramError as e:
+        log.info("gate buttons: %s", e)
+    db.kv(f"as_ok:{chat}", int(time.time()) if yes else "")
+    db.kv(f"as_ask:{chat}", "1")
+    if not yes:
+        return await posts.say(bot, uid, T.GATE_SELF_TG.format(name=esc(name)))
+    await posts.say(bot, uid, T.GATE_ALLOWED.format(name=esc(name)) + ("" if is_on() else "\n\n" + T.BIZ_IS_OFF))
+    held = [m for m in _held.pop(chat, []) if time.time() - m.date.timestamp() < T.BIZ_QUIET * 3600]
+    if not held or not is_on():
+        return
+    for m in held[:-1]:  # Claude бачить усе, що людина написала, а відповідає на останнє
+        file = kind_of(m)
+        db.say_add(chat, "b_user", ((f"({file}) " if file else "") + (m.text or m.caption or ""))[:brain.MAX_TEXT])
+    await respond(bot, held[-1], uid)
 
 
 def kind_of(msg):
@@ -121,7 +174,7 @@ def kind_of(msg):
 async def respond(bot, msg, owner):
     chat = msg.chat.id
     async with _talks.setdefault(chat, asyncio.Lock()):
-        if quiet(chat) or not is_on():
+        if not may(chat) or not is_on():
             return
         file = kind_of(msg)
         words = msg.text or msg.caption or ""
@@ -129,7 +182,7 @@ async def respond(bot, msg, owner):
             return  # стікер, реакція тощо
         text, keys, call, d = "", [], True, {}
         if msg.text and len(words) <= brain.MAX_TEXT and not brain.PRIVATE.search(words) and brain.left_today(chat):
-            before = [(ROLES[r], t) for r, t in db.talk(chat, tuple(ROLES))]
+            before = [(ROLES[r], t) for r, t in db.talk(chat, tuple(ROLES), n=16, hours=PAST)]
             try:
                 text, keys, call, d = await brain.reply_live(words, before, T.BRAIN_BUSINESS)
             except brain.BrainError as e:  # людина збою не бачить, повідомлення є в чаті власниці
@@ -145,7 +198,7 @@ async def respond(bot, msg, owner):
                 return
         else:
             db.say_add(chat, "b_user", (f"({file}) " if file else "") + words[:brain.MAX_TEXT])
-        if quiet(chat):  # поки Claude думав, власниця відповіла сама
+        if not may(chat):  # поки Claude думав, власниця відповіла сама
             return
         if call:
             if not await tell(bot, owner, msg, (f"({file}) " if file else "") + words):
