@@ -120,6 +120,12 @@ def knowledge():
                                 gift=T.BRAIN_GIFT if T.GIFT_FILE else T.BRAIN_NO_GIFT)
 
 
+def reel():
+    """Цифри з рілсу. Окремо від knowledge: ці числа не мають послаблювати перевірку вигаданих чисел (odd)."""
+    rows = [f"{n} = [{k}] {T.PRODUCTS[k][0]}" if k in T.PRODUCTS else f"{n} = {T.SOLD.get(k, k)}: {T.REEL_GONE}" for n, k in T.REEL.items()]
+    return "\n\n" + T.BRAIN_REEL.format(rows="\n".join(rows), gone=T.REEL_GONE) if rows else ""
+
+
 def odd(reply, source):
     """Цифри й посилання, яких немає ні в агенті, ні в розмові. Половину й подвоєне дозволяємо: обхват і півобхват, дві піжами."""
     known = posts.numbers(source)
@@ -144,7 +150,7 @@ async def _people(rules, data, before, extra):
     """Спільне для особистих і групи. Повертає (відповідь або "" якщо їй не можна вірити, [ключі моделей], чи кликати власницю, усі поля)."""
     know = knowledge()
     data = {"розмова раніше": [{"хто": T.BRAIN_WHO[r], "текст": PRIVATE.sub("(номер приховано)", t)} for r, t in before], **data}
-    d = await _ask(config.CLAUDE_PEOPLE, rules + "\n\n" + know, data,
+    d = await _ask(config.CLAUDE_PEOPLE, rules + "\n\n" + know + reel(), data,
                    _obj(reply={"type": "string"}, models={"type": "array", "items": {"type": "string", "enum": list(T.PRODUCTS)}},
                         to_owner={"type": "boolean"}, **{k: {"type": "boolean"} for k in extra}), 3000, "low", 25)
     answer = posts.no_dash(str(d.get("reply") or "")).strip()[:3500]
