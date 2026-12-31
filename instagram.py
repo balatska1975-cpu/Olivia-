@@ -40,6 +40,7 @@ GIVE_UP = 3 * 3600               # скільки чекаємо результ�
 esc, say, kb, state = posts.esc, posts.say, posts.kb, posts.state
 FILES = {}  # початок адреси → функція(назва файлу), яка дає шлях або None
 HOOKS = {}  # адреса → функція(заголовки, тіло), True якщо прийнято
+PAGES = {}  # початок адреси → функція(метод, решта адреси, тіло): (код, JSON) або None, якщо адреса чужа (konektor.py)
 _albums, _busy, _active, _skip = {}, {}, set(), set()
 
 # «В інстаграм: …», «Опублікуй в інсту …»: слова для агента, в опис поста не йдуть
@@ -117,6 +118,8 @@ class _Files(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path in ("/", "/igm/ping"):
             return self._out(200, b"ok", "text/plain")
+        if self._page(path, b""):
+            return None
         name = path[5:] if path.startswith("/igm/") else ""
         file = os.path.join(DIR, name) if NAME.fullmatch(name) else model_files().get(path[6:]) if path.startswith("/foto/") else next((f(path[len(p):]) for p, f in FILES.items() if path.startswith(p)), None)
         if not file:
@@ -158,13 +161,28 @@ class _Files(BaseHTTPRequestHandler):
 
     do_HEAD = do_GET
 
+    def do_DELETE(self):
+        if not self._page(self.path.split("?")[0], b""):
+            self._out(404, b"", "text/plain")
+
+    def _page(self, path, body):
+        """Адреси з PAGES. True, якщо вже відповіли."""
+        got = next((f(self.command, path[len(p):], body) for p, f in PAGES.items() if path.startswith(p)), None)
+        if got:
+            self._out(got[0], got[1], "application/json", {"Cache-Control": "no-store", **({"Allow": "POST"} if got[0] == 405 else {})})
+        return bool(got)
+
     def do_POST(self):
-        """Сповіщення від Zernio (comments.py). Без правильного підпису нічого не приймаємо."""
-        take, n = HOOKS.get(self.path.split("?")[0]), self.headers.get("Content-Length") or ""
-        if not take or not n.isdigit() or not 0 < int(n) <= 262144:
+        """Сповіщення від Zernio (comments.py) і конектор (konektor.py). Без правильного підпису чи ключа нічого не приймаємо."""
+        path = self.path.split("?")[0]
+        take, n = HOOKS.get(path), self.headers.get("Content-Length") or ""
+        page = any(path.startswith(p) for p in PAGES)
+        if not (take or page) or not n.isdigit() or not 0 < int(n) <= 262144:
             self.close_connection = True
             return self._out(404, b"", "text/plain")
         try:
+            if page:
+                return None if self._page(path, self.rfile.read(int(n))) else self._out(404, b"", "text/plain")
             ok = take(self.headers, self.rfile.read(int(n)))
         except Exception:
             log.exception("hook")

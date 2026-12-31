@@ -37,6 +37,7 @@ import db
 import direct
 import group
 import instagram
+import konektor
 import morning
 import oldchats
 import posts
@@ -1096,7 +1097,7 @@ async def post_init(app: Application):
 HANDLERS = {"start": start, "menu": menu_cmd, "zvyazok": contact_cmd,
             "admin": commands.admin_cmd, "stats": commands.stats_cmd, "post": post_cmd, "plan": posts.plan_cmd, "instagram": instagram.cmd,
             "pryvitannia": morning_cmd, "rozsylka": broadcast_cmd, "grupy": posts.groups_cmd, "zvit": report_cmd, "asystent": assistant.cmd, "direct": direct.cmd, "komentari": comments.cmd,
-            "reklama_test": reklama.test_cmd, "reklama_idei": reklama.ideas_cmd, "reklama_post": adpost.cmd, "reklama_stat": adstat.cmd, "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
+            "reklama_test": reklama.test_cmd, "reklama_idei": reklama.ideas_cmd, "reklama_post": adpost.cmd, "reklama_stat": adstat.cmd, "konektor": konektor.cmd, "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
 
 
 def main():
@@ -1119,6 +1120,7 @@ def main():
     adctl.add_handlers(app)
     oldchats.add_handlers(app)
     comments.add_handlers(app)
+    konektor.add_handlers(app)
     group.add_handlers(app)
     morning.add_handlers(app)
     app.add_handler(CallbackQueryHandler(on_callback))
