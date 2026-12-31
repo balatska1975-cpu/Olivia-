@@ -24,6 +24,7 @@ from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler,
 
 import adpeople
 import adpost
+import adstat
 import assistant
 import backup
 import brain
@@ -1090,7 +1091,7 @@ async def post_init(app: Application):
 HANDLERS = {"start": start, "menu": menu_cmd, "zvyazok": contact_cmd,
             "admin": commands.admin_cmd, "stats": commands.stats_cmd, "post": post_cmd, "plan": posts.plan_cmd, "instagram": instagram.cmd,
             "pryvitannia": morning_cmd, "rozsylka": broadcast_cmd, "grupy": posts.groups_cmd, "zvit": report_cmd, "asystent": assistant.cmd, "direct": direct.cmd, "komentari": comments.cmd,
-            "reklama_test": reklama.test_cmd, "reklama_idei": reklama.ideas_cmd, "reklama_post": adpost.cmd, "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
+            "reklama_test": reklama.test_cmd, "reklama_idei": reklama.ideas_cmd, "reklama_post": adpost.cmd, "reklama_stat": adstat.cmd, "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
 
 
 def main():
@@ -1109,6 +1110,7 @@ def main():
     direct.add_handlers(app)
     adpost.add_handlers(app)
     adpeople.add_handlers(app)
+    adstat.add_handlers(app)
     oldchats.add_handlers(app)
     comments.add_handlers(app)
     group.add_handlers(app)
