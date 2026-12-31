@@ -13,6 +13,7 @@ from telegram.error import TelegramError
 from telegram.ext import MessageHandler, filters
 
 import config
+import adpost
 import crm
 import db
 import instagram
@@ -26,7 +27,7 @@ NEED = {"users": {"user_id", "name", "username", "src", "joined", "last_seen", "
         "kv": {"key", "value"}, "events": {"user_id", "ev", "extra", "at"}}
 # Що після відновлення беремо з ПОТОЧНОЇ бази: щоб нічого не вийшло вдруге і розмови не обірвались
 KEEP = ("report_day", "report_try:", "copy_", "m_sent", "m_shown", "m_plan", "m_next", "m_skip", "remind_day", "gate_warn",
-        "version", "admin_list:", "q:", "ai_warn:", "as_", "dm_", "km_")
+        "version", "admin_list:", "q:", "ai_warn:", "as_", "dm_", "km_", "adp")
 FRESH = ("st:", "pv:", "bc_src:", "ans_album:", "album:", "pub_", "net_", "ig_", "restore:", "thanks:", "gthanks:", "crm_")  # старе з копії відкидаємо
 
 
@@ -195,6 +196,7 @@ def merge(path):
     instagram.setup(path)
     crm.setup(path)
     oldchats.setup(path)
+    adpost.setup(path)
     now = int(time.time())
     with closing(sqlite3.connect(config.DB_PATH)) as live, db.conn(path) as c:
         live.row_factory = sqlite3.Row
@@ -212,6 +214,9 @@ def merge(path):
         c.execute("DELETE FROM igposts")
         for r in live.execute("SELECT * FROM igposts").fetchall():
             c.execute(f"INSERT INTO igposts ({', '.join(r.keys())}) VALUES ({','.join('?' * len(r))})", tuple(r))
+        c.execute("DELETE FROM ads")  # реклама: лише поточна, щоб не забути, що вже запущено
+        for r in live.execute("SELECT * FROM ads").fetchall():
+            c.execute(f"INSERT INTO ads ({', '.join(r.keys())}) VALUES ({','.join('?' * len(r))})", tuple(r))
         crm.merge(live, c)
         c.execute("DELETE FROM oldchats")  # збір старих розмов: поточний
         for r in live.execute("SELECT * FROM oldchats").fetchall():

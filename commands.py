@@ -3,6 +3,7 @@
 Нова команда = рядок у T.COMMANDS + функція в HANDLERS у bot.py."""
 import json
 import logging
+import re
 from datetime import datetime
 
 from telegram import (BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat, BotCommandScopeDefault,
@@ -44,6 +45,21 @@ async def setup_menu(bot):
             await bot.set_my_commands(items(a), scope=BotCommandScopeChat(a))
         except TelegramError as e:
             log.warning("admin menu %s: %s", a, e)
+
+
+BARE = re.compile(r"\s*/?\s*([a-z][a-z_ ]{2,30}?)(?:\s+(on|off|https?://\S+))?\s*", re.I | re.A)
+
+
+async def bare(handlers, update, context):
+    """Команда, набрана без «/». True: виконали. Звичайний текст сюди не потрапляє: збігтися має все повідомлення."""
+    m = BARE.fullmatch(update.message.text or "")
+    name = re.sub(r"[ _]+", "_", m[1].strip().lower()) if m else ""
+    if name not in handlers or not allowed(name, update.effective_user.id):
+        return False
+    posts.state(update.effective_user.id, "")
+    context.args = [m[2]] if m[2] else []
+    await handlers[name](update, context)
+    return True
 
 
 # ================== /admin: закріплений список ==================

@@ -38,6 +38,7 @@ ALBUM_WAIT = 2.5                 # альбом приходить окреми�
 RESUME = 1800                    # після перезапуску продовжуємо підтверджену публікацію, якщо їй менше 30 хвилин
 GIVE_UP = 3 * 3600               # скільки чекаємо результат від Zernio
 esc, say, kb, state = posts.esc, posts.say, posts.kb, posts.state
+FILES = {}  # початок адреси → функція(назва файлу), яка дає шлях або None
 HOOKS = {}  # адреса → функція(заголовки, тіло), True якщо прийнято
 _albums, _busy, _active, _skip = {}, {}, set(), set()
 
@@ -117,7 +118,7 @@ class _Files(BaseHTTPRequestHandler):
         if path in ("/", "/igm/ping"):
             return self._out(200, b"ok", "text/plain")
         name = path[5:] if path.startswith("/igm/") else ""
-        file = os.path.join(DIR, name) if NAME.fullmatch(name) else model_files().get(path[6:]) if path.startswith("/foto/") else None
+        file = os.path.join(DIR, name) if NAME.fullmatch(name) else model_files().get(path[6:]) if path.startswith("/foto/") else next((f(path[len(p):]) for p, f in FILES.items() if path.startswith(p)), None)
         if not file:
             return self._out(404, b"", "text/plain")
         name = file

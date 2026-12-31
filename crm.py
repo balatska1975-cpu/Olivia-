@@ -290,7 +290,7 @@ async def on_callback(bot, uid, data, mid):
         target = str(db.kv(f"q:{mid}") or "")
         if target.startswith("d|"):
             _, conv, name = target.split("|", 2)
-            key, info = f"d:{conv}", (name, db.kv(f"dm_nick:{conv}") or "", T.CL_FROM_DM)
+            key, info = f"d:{conv}", (name, db.kv(f"dm_nick:{conv}") or "", T.CL_FROM_AD if db.kv(f"dm_ad:{conv}") else T.CL_FROM_DM)
         elif target.isdigit():
             u = db.user(int(target)) or {}
             key, info = f"t:{target}", (u.get("name"), u.get("username"), tg_src(int(target)))

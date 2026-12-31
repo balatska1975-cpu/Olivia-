@@ -18,6 +18,7 @@ AD_ACCOUNT = "act_1134999532598961"   # єдиний рекламний кабі
 CURRENCY = "USD"
 NEED = {"ads_management", "ads_read"}  # дозволи Meta, без яких рекламою не керувати
 _busy = {}
+people_check = None  # adpeople.py: чи передає Zernio позначку «прийшла з реклами»
 
 
 class AdError(Exception):
@@ -33,7 +34,8 @@ class AdError(Exception):
 WHY = {"insufficient_permissions": T.AD_WHY_KEY, "ads_addon_required": T.AD_WHY_PLAN, "payment_required": T.AD_WHY_PAY,
        "ads_connection_read_only": T.AD_WHY_READONLY, "ad_account_not_selected": T.AD_WHY_SELECT, "reconnect_required": T.AD_WHY_RECONNECT,
        "account_not_found": T.AD_WHY_RECONNECT, "ads_connection_required": T.AD_WHY_RECONNECT, "linked_account_required": T.AD_WHY_RECONNECT,
-       "account_parked": T.AD_WHY_PARKED, "resource_not_found": T.AD_WHY_NO_CABINET, "invalid_credentials": T.IG_BAD_KEY}
+       "account_parked": T.AD_WHY_PARKED, "resource_not_found": T.AD_WHY_NO_CABINET, "invalid_credentials": T.IG_BAD_KEY,
+       "custom_audience_terms_not_accepted": T.AD_WHY_TERMS.format(id=AD_ACCOUNT.removeprefix("act_"))}
 
 
 def _why(code, d):
@@ -180,6 +182,8 @@ async def test():
         shown = {"account_status", "payment", "spend_cap", "page", "instagram", "last_refusal"}
         out += [_fact(b) for b in health.get("blockers") or [] if b.get("check") not in shown or (checks.get(b["check"]) or {}).get("status") == "ok"]
         out.append(T.AD_NOT_READY)
+    if people_check:
+        out += ["", await people_check()]
     return "\n".join(out + ["", T.AD_TEST_END])
 
 
@@ -195,9 +199,11 @@ async def _run(update, context, name, wait, work):
     _busy[(uid, name)] = time.time()
 
     async def go():
+        markup = None
         try:
             await posts.say(bot, uid, wait)
             text = await work()
+            text, markup = text if isinstance(text, tuple) else (text, None)
         except AdError as e:
             text = T.AD_FAIL.format(why=e)
         except Exception as e:
@@ -205,7 +211,7 @@ async def _run(update, context, name, wait, work):
             text = T.AD_FAIL.format(why=esc(instagram._safe(e)[:150]) or T.IG_WHY_UNKNOWN)
         finally:
             _busy.pop((uid, name), None)
-        await posts.say(bot, uid, text)
+        await posts.say(bot, uid, text, markup)
     context.application.create_task(go())
 
 
@@ -213,6 +219,7 @@ async def _run(update, context, name, wait, work):
 
 LAST, TOP = 25, 3           # з останніх 25 дописів (сторіс не рахуємо) вибираємо 3
 PAGES = 6                   # сторіс багато: читаємо щонайбільше стільки сторінок по 100
+FEW = 50                    # менше переглядів: про відгук людей судити рано
 SMOOTH = 100                # щоб допис із 10 переглядами не вигравав через дві вподобайки
 WEIGHT = {"shares": 3, "saves": 3, "comments": 2, "likes": 1}  # поширення й збереження найкраще показують інтерес
 PRICE = re.compile(r"💰|(?<!\w)цін[аиу](?!\w)|\d{3,4}\s*(?:грн|₴|uah)", re.I)
@@ -273,6 +280,7 @@ def _idea(p, mark):
     day = str(p.get("publishedAt") or "")[:10].split("-")
     out = [T.AD_IDEA.format(mark=mark, kind=kind, day=f"{day[2]}.{day[1]}" if len(day) == 3 else "?", text=esc(text[:90] + ("…" if len(text) > 90 else "")) or T.AD_NO_TEXT),
            T.AD_IDEA_NUM.format(**{k: _num(p, k) for k in ("views", "likes", "comments", "saves", "shares")})]
+    out += [T.AD_NOTE_FEW] if _num(p, "views") < FEW else []
     out += [T.AD_NOTE_MUSIC] if withheld(p) else []
     out += [note for rx, note in ((PRICE, T.AD_NOTE_PRICE), (BRAND, T.AD_NOTE_BRAND), (HOLIDAY, T.AD_NOTE_HOLIDAY)) if rx.search(text)]
     return "\n".join(out + [esc(p["platformPostUrl"])])
@@ -292,7 +300,8 @@ async def ideas():
         out.append(T.AD_IDEAS_RISKY + "\n" + _idea(risky[0], "⚠️"))
     if clean and max(_num(p, "reach") for p in clean) < 500:
         out.append(T.AD_IDEAS_SMALL)
-    return "\n\n".join(out + [T.AD_IDEAS_MUSIC, T.AD_IDEAS_END])
+    keys = [[(T.BTN_AD_RUN.format(n=i), f"rk:post:{p['platformPostId']}")] for i, p in enumerate(clean, 1)]
+    return "\n\n".join(out + [T.AD_IDEAS_MUSIC, T.AD_IDEAS_END]), posts.kb(keys) if keys else None
 
 
 async def ideas_cmd(update, context):
