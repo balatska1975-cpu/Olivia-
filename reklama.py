@@ -1,7 +1,8 @@
 """Реклама в Instagram і Facebook через Zernio (API v2), той самий ключ ZERNIO_API_KEY. Команди лише для головної власниці.
 Кабінет рівно один (AD_ACCOUNT), інших агент не читає й не чіпає.
-Крок 1: /reklama_test. Тільки читає: нічого не створює, не змінює і не витрачає."""
+/reklama_test і /reklama_idei тільки читають: нічого не створюють, не змінюють і не витрачають."""
 import logging
+import re
 import time
 
 import httpx
@@ -183,19 +184,116 @@ async def test():
 
 
 async def test_cmd(update, context):
-    uid = update.effective_user.id
-    if time.time() - _busy.get(uid, 0) < 120:
-        return await posts.say(context.bot, uid, T.AD_TEST_BUSY)
-    _busy[uid] = time.time()
+    await _run(update, context, "test", T.AD_TEST_WAIT, test)
 
-    async def work():  # окремо, щоб покупчині не чекали
+
+async def _run(update, context, name, wait, work):
+    """Довга перевірка окремо, щоб покупчині не чекали. Друге натискання, поки триває перше, нічого не запускає."""
+    uid, bot = update.effective_user.id, context.bot
+    if time.time() - _busy.get((uid, name), 0) < 300:
+        return await posts.say(bot, uid, T.AD_TEST_BUSY)
+    _busy[(uid, name)] = time.time()
+
+    async def go():
         try:
-            await posts.say(context.bot, uid, T.AD_TEST_WAIT)
-            text = await test()
+            await posts.say(bot, uid, wait)
+            text = await work()
+        except AdError as e:
+            text = T.AD_FAIL.format(why=e)
         except Exception as e:
-            log.exception("reklama test")
+            log.exception("reklama %s", name)
             text = T.AD_FAIL.format(why=esc(instagram._safe(e)[:150]) or T.IG_WHY_UNKNOWN)
         finally:
-            _busy.pop(uid, None)
-        await posts.say(context.bot, uid, text)
-    context.application.create_task(work())
+            _busy.pop((uid, name), None)
+        await posts.say(bot, uid, text)
+    context.application.create_task(go())
+
+
+# ================== /reklama_idei ==================
+
+LAST, TOP = 25, 3           # з останніх 25 дописів (сторіс не рахуємо) вибираємо 3
+PAGES = 6                   # сторіс багато: читаємо щонайбільше стільки сторінок по 100
+SMOOTH = 100                # щоб допис із 10 переглядами не вигравав через дві вподобайки
+WEIGHT = {"shares": 3, "saves": 3, "comments": 2, "likes": 1}  # поширення й збереження найкраще показують інтерес
+PRICE = re.compile(r"💰|(?<!\w)цін[аиу](?!\w)|\d{3,4}\s*(?:грн|₴|uah)", re.I)
+BRAND = re.compile(r"набира\w+\s+(?:номер|цифр)|dior|діор|disney|дісней|мінні|juicy|gucci|chanel|louis|французьк\w+\s+(?:принт|шик)", re.I)
+HOLIDAY = re.compile(r"нов(?:им|ого|ий)\s+рок|новорічн|миколай|різдв|велик(?:день|одн)|8\s+березня", re.I)
+
+
+async def ig_account():
+    """Наш Instagram у Zernio: id підключення."""
+    d = await call("GET", "/accounts", params={"platform": "instagram", "limit": 100})
+    got = next((a for a in d.get("data") or [] if str(a.get("username") or "").lstrip("@").lower() == T.IG_NAME), None)
+    if not got:
+        raise AdError(T.AD_WHY_NO_IG.format(name=T.IG_NAME))
+    return got["id"]
+
+
+async def last_posts():
+    """Останні дописи й рілси без сторіс, від новіших."""
+    ask = {"accountId": await ig_account(), "sort": "published-desc", "include": "post", "metrics": "views,reach,likes,comments,shares,saves", "limit": 100}
+    out, seen = [], set()
+    for _ in range(PAGES):
+        d = await call("GET", "/metrics/posts", params=ask)
+        for p in d.get("data") or []:
+            pid, post = p.get("platformPostId"), p.get("post") or {}
+            if pid and pid not in seen and post.get("mediaProductType") in ("FEED", "REELS") and p.get("platformPostUrl") and not p.get("isAd"):
+                seen.add(pid)
+                out.append(p)
+        ask["cursor"] = (d.get("pagination") or {}).get("nextCursor")
+        if len(out) >= LAST or not ask["cursor"]:
+            break
+    return out[:LAST]
+
+
+def _num(p, name):
+    v = (p.get("metrics") or {}).get(name)
+    return v if isinstance(v, (int, float)) else 0
+
+
+def score(p):
+    """Частка людей, які відгукнулись: поширення й збереження важать найбільше."""
+    return sum(_num(p, k) * w for k, w in WEIGHT.items()) / (max(_num(p, "reach"), _num(p, "views")) + SMOOTH)
+
+
+def withheld(p):
+    """Instagram не віддає відео допису: найчастіше через музику з його бібліотеки."""
+    return any(m.get("mediaStatus") == "unavailable" for m in (p.get("post") or {}).get("mediaItems") or [])
+
+
+def risk(p):
+    """Музика або візерунок, схожий на бренд: у трійку такий допис не беремо."""
+    return withheld(p) or bool(BRAND.search(str((p.get("post") or {}).get("content") or "")))
+
+
+def _idea(p, mark):
+    post = p.get("post") or {}
+    text = " ".join(str(post.get("content") or "").split())
+    kind = T.AD_KINDS["reel" if post.get("mediaProductType") == "REELS" else "carousel" if post.get("mediaType") == "carousel" else "video" if post.get("mediaType") == "video" else "photo"]
+    day = str(p.get("publishedAt") or "")[:10].split("-")
+    out = [T.AD_IDEA.format(mark=mark, kind=kind, day=f"{day[2]}.{day[1]}" if len(day) == 3 else "?", text=esc(text[:90] + ("…" if len(text) > 90 else "")) or T.AD_NO_TEXT),
+           T.AD_IDEA_NUM.format(**{k: _num(p, k) for k in ("views", "likes", "comments", "saves", "shares")})]
+    out += [T.AD_NOTE_MUSIC] if withheld(p) else []
+    out += [note for rx, note in ((PRICE, T.AD_NOTE_PRICE), (BRAND, T.AD_NOTE_BRAND), (HOLIDAY, T.AD_NOTE_HOLIDAY)) if rx.search(text)]
+    return "\n".join(out + [esc(p["platformPostUrl"])])
+
+
+async def ideas():
+    got = await last_posts()
+    good = [p for p in got if score(p) > 0]
+    if not good:
+        return T.AD_IDEAS_NONE
+    good.sort(key=score, reverse=True)  # однакові: новіший вище
+    clean = [p for p in good if not risk(p)][:TOP]
+    out = [T.AD_IDEAS_HEAD.format(n=len(got))]
+    out += [_idea(p, f"{i}.") for i, p in enumerate(clean, 1)] or [T.AD_IDEAS_ALL_RISK]
+    risky = [p for p in good if risk(p) and (len(clean) < TOP or score(p) > score(clean[-1]))][:1]
+    if risky:
+        out.append(T.AD_IDEAS_RISKY + "\n" + _idea(risky[0], "⚠️"))
+    if clean and max(_num(p, "reach") for p in clean) < 500:
+        out.append(T.AD_IDEAS_SMALL)
+    return "\n\n".join(out + [T.AD_IDEAS_MUSIC, T.AD_IDEAS_END])
+
+
+async def ideas_cmd(update, context):
+    await _run(update, context, "ideas", T.AD_IDEAS_WAIT, ideas)
