@@ -185,10 +185,10 @@ SELF = re.compile(r"(?<!\w)(?:ШІ|AI|бот(?:а|ом|у|и)?|помічни\w+
 async def reply_live(text, before, rules):
     """Direct і особисті власниці: коротко, як пише вона сама. Повертає (відповідь або "", [моделі], чи кликати власницю, поля)."""
     answer, keys, call, d = await _people("\n\n".join((T.BRAIN_PEOPLE, T.BRAIN_LIVE, rules)), {"нове повідомлення": text}, before,
-                                          ("answer", "order", "photo", "bot", "like") + (("form", "sizes") if rules.startswith(T.BRAIN_DIRECT) else ()))
+                                          ("answer", "order", "photo", "bot", "like") + (("form", "sizes", "pause") if rules.startswith(T.BRAIN_DIRECT) else ()))
     if liked(d):  # розмову завершено: слів не треба
         return "", [], False, d
-    call = bool(call or d.get("order") or WAIT.search(answer))
+    call = bool(call or d.get("order") or d.get("pause") or WAIT.search(answer))
     if d.get("bot") and not answer and not d.get("to_owner"):
         call = False
     answer = _clean(answer)
@@ -215,12 +215,12 @@ async def reply_comment(text, before, post):
 
 def liked(d):
     """Досить сердечка: «навзаєм», «ок», смайлик."""
-    return bool(d.get("like")) and not any(d.get(k) for k in ("to_owner", "order", "photo", "bot"))
+    return bool(d.get("like")) and not any(d.get(k) for k in ("to_owner", "order", "photo", "bot", "pause"))
 
 
 def quiet(d):
     """Не про магазин: мовчимо."""
-    return not (d.get("answer") or d.get("to_owner") or d.get("order") or d.get("bot"))
+    return not (d.get("answer") or d.get("to_owner") or d.get("order") or d.get("bot") or d.get("pause"))
 
 
 def hold(answer, d=None):
