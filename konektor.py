@@ -1,5 +1,6 @@
 """Конектор для Claude (MCP через HTTP), ТІЛЬКИ читання: історія роботи з CLAUDE.md та інших .md і дані агента з бази.
-Адреса PUBLIC_URL/mcp/<ключ>. Ключ рахується з BOT_TOKEN, ніде не зберігається й у журнал не пишеться. Новий BOT_TOKEN = нова адреса.
+Адреса PUBLIC_URL/mcp/<ключ>. Ключ рахується з BOT_TOKEN і випадкової добавки kv mcp_salt (сама вона нічого не відкриває),
+у журнал не пишеться. Кнопка «Нова адреса» міняє добавку: стара адреса одразу не діє.
 Телефони, картки й дані для відправки приховуємо (oldchats.hide), ключ підпису Zernio з kv не віддаємо."""
 import glob
 import hashlib
@@ -22,6 +23,7 @@ import httpx
 import brain
 import config
 import crm
+import db
 import direct
 import instagram
 import oldchats
@@ -42,7 +44,7 @@ class Bad(Exception):
 
 
 def key():
-    return hmac.new(config.BOT_TOKEN.encode(), b"olivia-mcp-v1", hashlib.sha256).hexdigest()
+    return hmac.new(config.BOT_TOKEN.encode(), f"olivia-mcp-v2:{db.kv('mcp_salt') or ''}".encode(), hashlib.sha256).hexdigest()
 
 
 def url():
@@ -471,7 +473,31 @@ async def alive():
 async def cmd(update, context):
     if not config.PUBLIC_URL:
         return await posts.say(context.bot, config.MAIN_ID, T.KON_NO_URL)
-    await posts.say(context.bot, config.MAIN_ID, T.KON.format(url=url(), state=T.KON_OK if await alive() else T.KON_DEAD))
+    await show(context.bot)
+
+
+def mark():
+    """Позначка поточної адреси для кнопок: подвійне чи старе натискання нову адресу вдруге не змінить."""
+    return hashlib.sha256(key().encode()).hexdigest()[:10]
+
+
+async def show(bot):
+    await posts.say(bot, config.MAIN_ID, T.KON.format(url=url(), state=T.KON_OK if await alive() else T.KON_DEAD),
+                    posts.kb([[(T.BTN_KON_NEW, "mcp:ask")]]))
+
+
+async def on_callback(bot, data, mid):
+    """mcp:ask питає, mcp:yes:<позначка> міняє адресу, mcp:no лишає."""
+    if data == "mcp:ask":
+        return await posts.say(bot, config.MAIN_ID, T.KON_ASK, posts.kb([[(T.BTN_YES, f"mcp:yes:{mark()}"), (T.BTN_NO, "mcp:no")]]))
+    await posts._no_buttons(bot, config.MAIN_ID, mid)
+    if data == "mcp:no":
+        return await posts.say(bot, config.MAIN_ID, T.KON_KEPT)
+    if data != f"mcp:yes:{mark()}":
+        return await posts.say(bot, config.MAIN_ID, T.KON_OLD)
+    db.kv("mcp_salt", secrets.token_hex(16))
+    await posts.say(bot, config.MAIN_ID, T.KON_NEW)
+    await show(bot)
 
 
 def add_handlers(app):
