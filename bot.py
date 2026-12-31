@@ -22,6 +22,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ContextTypes,
                           MessageHandler, filters)
 
+import adctl
 import adpeople
 import adpost
 import adstat
@@ -866,6 +867,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_admin(chat_id, context)
         return
 
+    # Власниця набрала команду без «/»: «reklama_test», «Reklama test», «direct on»
+    if config.is_admin(uid) and not msg.reply_to_message and await commands.bare(HANDLERS, update, context):
+        return
+
     # 2) Власниця відповідає на питання звичайним «Відповісти» в Telegram (або кнопкою ➕, нижче)
     if config.is_admin(uid) and msg.reply_to_message:
         target = db.kv(f"q:{msg.reply_to_message.message_id}")
@@ -1111,6 +1116,7 @@ def main():
     adpost.add_handlers(app)
     adpeople.add_handlers(app)
     adstat.add_handlers(app)
+    adctl.add_handlers(app)
     oldchats.add_handlers(app)
     comments.add_handlers(app)
     group.add_handlers(app)

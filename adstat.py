@@ -157,6 +157,12 @@ def block(x, short=False):
     return "\n".join(out + ([T.AS_MARKED.format(n=mine)] if mine else []))
 
 
+def keys(shown):
+    """Кнопки керування: лише для реклам, які запустив агент."""
+    got = [[(T.BTN_RC.format(n=x["our"]["id"]), f"rc:card:{x['our']['id']}")] for x in shown if x["our"] and x["our"]["status"] in ("active", "paused")]
+    return posts.kb(got) if got else None
+
+
 async def blockers(where):
     """Реклама ввімкнена, а показів немає: чи не заважає кабінет або картка."""
     try:
@@ -171,7 +177,7 @@ async def stat():
     live = [x for x in got if x["state"] in LIVE or x["state"] == "unsure" or (x["our"] and x["our"]["end_at"] > time.time())]
     old = [x for x in got if x not in live and (x["our"] or number(x["all"].get("spend")))][:SHOW_OLD]
     if not live and not old:
-        return T.AS_NONE
+        return T.AS_NONE, None
     out = [T.AS_HEAD] + ([block(x) for x in live[:SHOW_LIVE]] or [T.AS_NOW_NONE])
     if len(live) > SHOW_LIVE:
         out.append(T.AS_MORE.format(n=len(live) - SHOW_LIVE))
@@ -179,7 +185,7 @@ async def stat():
         out += ["\n".join(bad)] if (bad := await blockers(where)) else []
     if old:
         out += [T.AS_OLD_HEAD] + [block(x, short=True) for x in old]
-    return "\n\n".join(out + [T.AS_STORED if stored else T.AS_NOTE])
+    return "\n\n".join(out + [T.AS_STORED if stored else T.AS_NOTE]), keys(live[:SHOW_LIVE] + old)
 
 
 async def cmd(update, context):
@@ -189,15 +195,15 @@ async def cmd(update, context):
 # ================== звіт о 21:00 ==================
 
 async def evening():
-    """(текст або "", які кампанії зараз ідуть). Закінчену показуємо один раз, підсумком."""
+    """(текст або "", які кампанії зараз ідуть, кнопки). Закінчену показуємо один раз, підсумком."""
     before, now = json.loads(db.kv("adp_live") or "[]"), time.time()
     got, stored, _ = await collect(today=True)
     live = [x for x in got if x["state"] in LIVE]
     done = [x for x in got if x not in live and (x["cid"] in before or (x["our"] and x["state"] == "completed" and now - 86400 < x["our"]["end_at"] <= now))]
     if not live and not done:
-        return "", []
+        return "", [], None
     out = [T.AS_EVENING.format(date=f"{datetime.now(config.TZ):%d.%m}")] + [block(x, short=True) for x in (live + done)[:SHOW_LIVE]]
-    return "\n\n".join(out + ([T.AS_STORED] if stored else [])), [x["cid"] for x in live if x["cid"]]
+    return "\n\n".join(out + ([T.AS_STORED] if stored else [])), [x["cid"] for x in live if x["cid"]], keys((live + done)[:SHOW_LIVE])
 
 
 async def job(context):
@@ -206,7 +212,7 @@ async def job(context):
     if not config.ZERNIO_API_KEY or not HOUR <= now.hour < HOUR + 2 or db.kv("adp_day") == day:
         return
     try:
-        text, live = await evening()
+        text, live, markup = await evening()
     except reklama.AdError as e:
         if now.hour == HOUR:  # до 22:00 пробуємо ще
             return log.warning("evening: %s", e)
@@ -217,7 +223,7 @@ async def job(context):
     if text:
         db.kv("adp_day", day)  # до відправки: після перезапуску не повториться
         try:
-            await posts.say(context.bot, config.MAIN_ID, text)
+            await posts.say(context.bot, config.MAIN_ID, text, markup)
         except TelegramError as e:
             log.warning("evening send: %s", e)
             db.kv("adp_day", "")

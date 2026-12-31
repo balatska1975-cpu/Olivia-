@@ -180,6 +180,8 @@ def iso(ts):
 def body_of(a, end, ig, check=False):
     s, total = a["spec"], a["spec"]["usd"] * a["spec"]["days"]
     who = {"ageMin": s["ages"][0], "ageMax": s["ages"][1], "gender": s["gender"], "placements": {"publisherPlatforms": ["instagram"]}}
+    if s.get("crowd"):
+        who["audienceExclude" if s["crowd"] == "new" else "audienceInclude"] = [s["aud"]["id"]]
     who.update({"cities": [{"key": s["city"]["key"], "radius": RADIUS, "distance_unit": "kilometer"}]} if s["city"] else {"countries": ["UA"]})
     base = {"name": f"Olivia #{a['id']} {datetime.fromtimestamp(a['created'], config.TZ):%d.%m.%Y}", "instagramAccountId": ig, "status": "ACTIVE"}
     if s["src"].get("post"):
@@ -203,12 +205,68 @@ def guard(a, body, now):
     if not ok:
         log.error("guard: %s", body)
         raise AdError(T.RK_LIMIT)
-    others = [x for x in running() if x["id"] != a["id"]]
-    if any(all(x["spec"]["src"].get(k) == s["src"].get(k) for k in ("post", "clip")) for x in others):
-        raise AdError(T.RK_TWICE)
+    room(a)
+
+
+def room(a):
+    """Чи вміщається ця реклама в денний ліміт поруч із тими, що йдуть. Ті, що на паузі, грошей не витрачають: їх перевіримо перед продовженням."""
+    s = a["spec"]
+    others = [x for x in running() if x["id"] != a["id"] and x["status"] != "paused"]
+    if any(all(x["spec"]["src"].get(k) == s["src"].get(k) for k in ("post", "clip")) and {x["spec"].get("crowd"), s.get("crowd")} != {"new", "again"} for x in others):
+        raise AdError(T.RK_TWICE)  # той самий допис двічі можна лише різним людям: новим і тим, хто вже взаємодіяв
     busy = sum(x["usd"] for x in others)
     if busy + s["usd"] > MAX_USD:
         raise AdError(T.RK_LIMIT_DAY.format(busy=busy, usd=s["usd"], max=MAX_USD))
+
+
+async def live(a):
+    """Що з рекламою просто зараз: active, paused або інший стан Meta."""
+    d = await reklama.call("GET", f"/ads/{a['ids'].get('platformAdId')}/live-status")
+    if not d.get("statusReadAt"):
+        raise AdError(T.RC_NO_LIVE)
+    if str(d.get("platformCampaignStatus") or "").upper() == "PAUSED" or d.get("status") == "paused":
+        return "paused"
+    if "rejected" in (d.get("status"), d.get("reviewStatus")):
+        return "rejected"
+    return "active" if d.get("status") in ("active", "pending_review") else str(d.get("status") or "unknown")
+
+
+async def sync():
+    """Паузу могли поставити чи зняти в Ads Manager: звіряємо, перш ніж рахувати денний ліміт."""
+    for a in running():
+        if a["status"] not in ("active", "paused") or a["spec"].get("pend"):
+            continue
+        try:
+            now = await live(a)
+        except AdError:
+            if a["status"] == "paused":  # не знаємо, чи вона не витрачає гроші
+                raise
+            continue
+        if now in ("active", "paused") and now != a["status"]:
+            move(a["id"], a["status"], now)
+
+
+AUD_DAYS = 365
+
+
+async def crowd_id(path, by, ig):
+    """Група людей у Meta, які взаємодіяли з нашим Instagram за рік. Створюємо один раз, грошей це не коштує."""
+    ask = {**by, "type": "meta_engagement", "limit": 100}
+    for _ in range(10):
+        d = await reklama.call("GET", path + "/audiences", params=ask)
+        got = next((x for x in d.get("data") or [] if x.get("name") == T.RK_AUD_NAME and x.get("platformAudienceId")), None)
+        if got:
+            return {"id": str(got["platformAudienceId"]), "size": got.get("size") or 0, "new": False}
+        ask["cursor"] = (d.get("pagination") or {}).get("nextCursor")
+        if not ask["cursor"]:
+            break
+    key = db.kv("adp_aud") or str(uuid.uuid4())
+    db.kv("adp_aud", key)  # повтор після обриву другої групи не створить
+    d = await reklama.call("POST", path + "/audiences", {"type": "meta_engagement", "name": T.RK_AUD_NAME, "engagementSource": "instagram", "sourceId": ig, "retentionDays": AUD_DAYS}, by, key)
+    if not d.get("platformAudienceId"):
+        raise AdError(T.RK_NO_AUD)
+    db.kv("adp_aud", "")
+    return {"id": str(d["platformAudienceId"]), "size": 0, "new": True}
 
 
 async def cabinet():
@@ -239,6 +297,9 @@ async def check(a):
         raise AdError(T.RK_NOT_READY)
     if a["spec"]["src"].get("clip"):
         await clip_ready(a)
+    await sync()
+    if a["spec"].get("crowd"):
+        a["spec"]["aud"] = await crowd_id(path, by, ig)
     body = body_of(a, end, ig)
     guard(a, body, now)
     await reklama.call("POST", f"{path}/{kind_of(a)}/validations", body_of(a, end, ig, check=True), by)
@@ -267,7 +328,7 @@ def names(a):
 
 
 def who_text(s):
-    return T.RK_WHO.format(gender=T.RK_GENDER[s["gender"]], a=s["ages"][0], b=s["ages"][1], geo=T.RK_CITY.format(city=esc(s["city"]["name"]), km=RADIUS) if s["city"] else T.RK_UA)
+    return T.RK_WHO.format(gender=T.RK_GENDER[s["gender"]], a=s["ages"][0], b=s["ages"][1], geo=T.RK_CITY.format(city=esc(s["city"]["name"]), km=RADIUS) if s["city"] else T.RK_UA) + T.RK_CROWD[s.get("crowd") or ""]
 
 
 def what_text(a):
@@ -284,6 +345,11 @@ def notes(a):
         out.append(T.AD_NOTE_PRICE)
     if s["days"] == 1:
         out.append(T.RK_NOTE_DAY)
+    aud = s.get("aud") if s.get("crowd") else None
+    if aud and (aud["new"] or not aud["size"]):
+        out.append(T.RK_NOTE_AUD_NEW)
+    elif aud and s["crowd"] == "again":
+        out.append(T.RK_NOTE_AUD_SMALL if aud["size"] <= 1000 else T.RK_NOTE_AUD.format(n=aud["size"]))
     return "\n".join(out)
 
 
@@ -304,7 +370,7 @@ def view(a):
         ages = [b(("✅ " if list(x) == s["ages"] else "") + f"{x[0]}-{x[1]}", "age", f"{x[0]}-{x[1]}") for x in AGES]
         return (T.RK_WHO_EDIT.format(who=who_text(s)), kb([ages[:2], ages[2:], [b(T.BTN_RK_AGE, "agein")],
                 [b(("✅ " if s["gender"] == g else "") + T.RK_GENDER_BTN[g], "g", g) for g in ("female", "all")],
-                [b(("" if s["city"] else "✅ ") + T.RK_UA, "ua"), b(("✅ " + s["city"]["name"][:20]) if s["city"] else T.BTN_RK_CITY, "cityin")], [b(T.BTN_RK_BACK, "set")]]))
+                [b(("" if s["city"] else "✅ ") + T.RK_UA, "ua"), b(("✅ " + s["city"]["name"][:20]) if s["city"] else T.BTN_RK_CITY, "cityin")], [b(("✅ " if (s.get("crowd") or "") == c else "") + t, "crowd", c) for c, t in T.RK_CROWD_BTN.items()], [b(T.BTN_RK_BACK, "set")]]))
     return (T.RK_CARD.format(what=what_text(a), models=esc(names(a)), who=who_text(s), days=T.RK_DAYS[s["days"]], usd=s["usd"], total=s["usd"] * s["days"]),
             kb([[b(("✅ " if s["days"] == d else "") + T.RK_DAYS[d], "d", d) for d in DAYS], [b(("✅ " if s["usd"] == u else "") + f"${u} на день", "u", u) for u in USD],
                 [b(T.BTN_RK_WHO, "who")], [b(T.BTN_RK_CHECK, "check")], stop]))
@@ -502,6 +568,8 @@ async def on_button(update, context):
         edit(a, ages=[int(x) for x in arg.split("-")])
     elif act == "g" and arg in T.RK_GENDER:
         edit(a, gender=arg)
+    elif act == "crowd" and arg in T.RK_CROWD:
+        edit(a, crowd=arg)
     elif act == "ua":
         edit(a, city=None)
     elif act == "city" and arg in (s.get("found") or {}):
@@ -670,6 +738,7 @@ async def finish(bot, a, status, text=""):
     name, markup = json.loads(a["body"])["name"], None
     if status == "active":
         text = T.RK_DONE.format(total=a["total"], end=ago(a["end_at"]), name=esc(name), models=esc(names(a)))
+        markup = kb([[(T.BTN_RC.format(n=a["id"]), f"rc:card:{a['id']}")]])
     elif status == "unsure":
         text, markup = T.RK_UNSURE.format(name=esc(name)), kb([[(T.BTN_RK_GONE, f"rk:gone:{a['id']}:0:")]])
     try:

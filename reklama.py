@@ -34,7 +34,8 @@ class AdError(Exception):
 WHY = {"insufficient_permissions": T.AD_WHY_KEY, "ads_addon_required": T.AD_WHY_PLAN, "payment_required": T.AD_WHY_PAY,
        "ads_connection_read_only": T.AD_WHY_READONLY, "ad_account_not_selected": T.AD_WHY_SELECT, "reconnect_required": T.AD_WHY_RECONNECT,
        "account_not_found": T.AD_WHY_RECONNECT, "ads_connection_required": T.AD_WHY_RECONNECT, "linked_account_required": T.AD_WHY_RECONNECT,
-       "account_parked": T.AD_WHY_PARKED, "resource_not_found": T.AD_WHY_NO_CABINET, "invalid_credentials": T.IG_BAD_KEY}
+       "account_parked": T.AD_WHY_PARKED, "resource_not_found": T.AD_WHY_NO_CABINET, "invalid_credentials": T.IG_BAD_KEY,
+       "custom_audience_terms_not_accepted": T.AD_WHY_TERMS.format(id=AD_ACCOUNT.removeprefix("act_"))}
 
 
 def _why(code, d):
@@ -218,6 +219,7 @@ async def _run(update, context, name, wait, work):
 
 LAST, TOP = 25, 3           # з останніх 25 дописів (сторіс не рахуємо) вибираємо 3
 PAGES = 6                   # сторіс багато: читаємо щонайбільше стільки сторінок по 100
+FEW = 50                    # менше переглядів: про відгук людей судити рано
 SMOOTH = 100                # щоб допис із 10 переглядами не вигравав через дві вподобайки
 WEIGHT = {"shares": 3, "saves": 3, "comments": 2, "likes": 1}  # поширення й збереження найкраще показують інтерес
 PRICE = re.compile(r"💰|(?<!\w)цін[аиу](?!\w)|\d{3,4}\s*(?:грн|₴|uah)", re.I)
@@ -278,6 +280,7 @@ def _idea(p, mark):
     day = str(p.get("publishedAt") or "")[:10].split("-")
     out = [T.AD_IDEA.format(mark=mark, kind=kind, day=f"{day[2]}.{day[1]}" if len(day) == 3 else "?", text=esc(text[:90] + ("…" if len(text) > 90 else "")) or T.AD_NO_TEXT),
            T.AD_IDEA_NUM.format(**{k: _num(p, k) for k in ("views", "likes", "comments", "saves", "shares")})]
+    out += [T.AD_NOTE_FEW] if _num(p, "views") < FEW else []
     out += [T.AD_NOTE_MUSIC] if withheld(p) else []
     out += [note for rx, note in ((PRICE, T.AD_NOTE_PRICE), (BRAND, T.AD_NOTE_BRAND), (HOLIDAY, T.AD_NOTE_HOLIDAY)) if rx.search(text)]
     return "\n".join(out + [esc(p["platformPostUrl"])])
