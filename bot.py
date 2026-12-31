@@ -725,6 +725,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "ask_cancel":
         state(uid, "")
         await context.bot.send_message(chat_id, T.ASK_CANCELLED, reply_markup=kb_bottom(uid))
+    elif config.is_main(uid) and data.startswith("mcp:"):
+        await konektor.on_callback(context.bot, data, q.message.message_id)
     elif config.is_admin(uid) and data.startswith("clh:"):
         await oldchats.on_callback(context.bot, uid, data, q.message.message_id)
     elif config.is_admin(uid) and data.startswith("cl:"):
