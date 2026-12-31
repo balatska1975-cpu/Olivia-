@@ -27,7 +27,7 @@ NEED = {"users": {"user_id", "name", "username", "src", "joined", "last_seen", "
         "kv": {"key", "value"}, "events": {"user_id", "ev", "extra", "at"}}
 # Що після відновлення беремо з ПОТОЧНОЇ бази: щоб нічого не вийшло вдруге і розмови не обірвались
 KEEP = ("report_day", "report_try:", "copy_", "m_sent", "m_shown", "m_plan", "m_next", "m_skip", "remind_day", "gate_warn",
-        "version", "admin_list:", "q:", "ai_warn:", "as_", "dm_", "km_")
+        "version", "admin_list:", "q:", "ai_warn:", "as_", "dm_", "km_", "adp")
 FRESH = ("st:", "pv:", "bc_src:", "ans_album:", "album:", "pub_", "net_", "ig_", "restore:", "thanks:", "gthanks:", "crm_")  # старе з копії відкидаємо
 
 

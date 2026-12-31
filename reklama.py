@@ -18,6 +18,7 @@ AD_ACCOUNT = "act_1134999532598961"   # єдиний рекламний кабі
 CURRENCY = "USD"
 NEED = {"ads_management", "ads_read"}  # дозволи Meta, без яких рекламою не керувати
 _busy = {}
+people_check = None  # adpeople.py: чи передає Zernio позначку «прийшла з реклами»
 
 
 class AdError(Exception):
@@ -180,6 +181,8 @@ async def test():
         shown = {"account_status", "payment", "spend_cap", "page", "instagram", "last_refusal"}
         out += [_fact(b) for b in health.get("blockers") or [] if b.get("check") not in shown or (checks.get(b["check"]) or {}).get("status") == "ok"]
         out.append(T.AD_NOT_READY)
+    if people_check:
+        out += ["", await people_check()]
     return "\n".join(out + ["", T.AD_TEST_END])
 
 

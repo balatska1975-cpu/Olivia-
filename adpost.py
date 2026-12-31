@@ -18,6 +18,7 @@ import httpx
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import CallbackQueryHandler
 
+import adpeople
 import brain
 import config
 import db
@@ -87,8 +88,11 @@ def running():
     return [a for a in rows("sending", "active", "paused", "unsure") if a["end_at"] > time.time()]
 
 
-def models():
+def models(conv=""):
     """Про які моделі йде реклама: для відповідей у Direct. Своїх реклам немає: список T.AD_MODELS, як і було."""
+    own = adpeople.models_of(conv) if conv else []
+    if own:
+        return own
     ads = [a for a in running() if a["status"] == "active"]
     return list(dict.fromkeys(k for a in ads for k in a["spec"].get("models") or [])) if ads else T.AD_MODELS
 

@@ -22,6 +22,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ContextTypes,
                           MessageHandler, filters)
 
+import adpeople
 import adpost
 import assistant
 import backup
@@ -1107,6 +1108,7 @@ def main():
     instagram.add_handlers(app)
     direct.add_handlers(app)
     adpost.add_handlers(app)
+    adpeople.add_handlers(app)
     oldchats.add_handlers(app)
     comments.add_handlers(app)
     group.add_handlers(app)
