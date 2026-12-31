@@ -429,10 +429,16 @@ async def from_ad(conv):
     return time.time() - seen < 7 * DAY
 
 
+def ad_models():
+    """Моделі, на які йде реклама. Запуск реклами (adpost.py) підставляє сюди свій список."""
+    return T.AD_MODELS
+
+
 def ad_rules(came):
-    """Правила на час реклами. Реклами немає (T.AD_MODELS порожній): нічого не додаємо."""
-    names = [f"{T.PRODUCTS[k][0]} ({k})" for k in T.AD_MODELS if k in T.PRODUCTS]
-    return "\n\n" + T.BRAIN_AD.format(models="; ".join(names), came=T.BRAIN_AD_CAME if came else "") if names else ""
+    """Правила на час реклами. Реклами немає (список порожній): нічого не додаємо."""
+    keys = ad_models()
+    names = [f"{T.PRODUCTS[k][0]} ({k})" for k in keys if k in T.PRODUCTS]
+    return "\n\n" + T.BRAIN_AD.format(colors=T.BRAIN_AD_TRIO if set(keys) == set(T.AD_TRIO) else T.BRAIN_AD_COLORS, models="; ".join(names), came=T.BRAIN_AD_CAME if came else "") if names else ""
 
 
 # ================== дані для відправки ==================
@@ -557,7 +563,7 @@ async def talk(bot, c, uid, msgs, who, new):
         if now - note[0] < 7 * DAY:  # розмова почалась із коментаря під постом
             before = [("user", note[1])] + before
         try:
-            answer, keys, need, d = await brain.reply_live(words, before, T.BRAIN_DIRECT + ad_rules(T.AD_MODELS and await from_ad(conv)))
+            answer, keys, need, d = await brain.reply_live(words, before, T.BRAIN_DIRECT + ad_rules(ad_models() and await from_ad(conv)))
             ai = True
             if brain.quiet(d):
                 db.say_add(uid, "d_skip", "", ai=1)  # особисте чи реклама: мовчимо, текст не зберігаємо

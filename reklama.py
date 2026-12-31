@@ -195,9 +195,11 @@ async def _run(update, context, name, wait, work):
     _busy[(uid, name)] = time.time()
 
     async def go():
+        markup = None
         try:
             await posts.say(bot, uid, wait)
             text = await work()
+            text, markup = text if isinstance(text, tuple) else (text, None)
         except AdError as e:
             text = T.AD_FAIL.format(why=e)
         except Exception as e:
@@ -205,7 +207,7 @@ async def _run(update, context, name, wait, work):
             text = T.AD_FAIL.format(why=esc(instagram._safe(e)[:150]) or T.IG_WHY_UNKNOWN)
         finally:
             _busy.pop((uid, name), None)
-        await posts.say(bot, uid, text)
+        await posts.say(bot, uid, text, markup)
     context.application.create_task(go())
 
 
@@ -292,7 +294,8 @@ async def ideas():
         out.append(T.AD_IDEAS_RISKY + "\n" + _idea(risky[0], "⚠️"))
     if clean and max(_num(p, "reach") for p in clean) < 500:
         out.append(T.AD_IDEAS_SMALL)
-    return "\n\n".join(out + [T.AD_IDEAS_MUSIC, T.AD_IDEAS_END])
+    keys = [[(T.BTN_AD_RUN.format(n=i), f"rk:post:{p['platformPostId']}")] for i, p in enumerate(clean, 1)]
+    return "\n\n".join(out + [T.AD_IDEAS_MUSIC, T.AD_IDEAS_END]), posts.kb(keys) if keys else None
 
 
 async def ideas_cmd(update, context):

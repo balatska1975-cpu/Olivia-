@@ -22,6 +22,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, ContextTypes,
                           MessageHandler, filters)
 
+import adpost
 import assistant
 import backup
 import brain
@@ -873,6 +874,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if config.is_admin(uid) and text and await crm.on_text(context.bot, uid, text):  # нотатка, місто чи ім'я для картки клієнта
         return
 
+    if config.is_main(uid) and text and await adpost.on_text(context, uid, text):  # посилання, вік чи місто для реклами
+        return
+
     st = state(uid)
     order = config.is_admin(uid) and st not in ("bc_wait", "bc_ready") and not st.startswith("ask") and (not st.startswith("ig") or st.endswith(":auto")) and bool(brain.TASK.match(text))
     if order:  # явне завдання («напиши пост про…») не стає ні відповіддю покупчині, ні правкою поста
@@ -1066,6 +1070,7 @@ async def post_init(app: Application):
     posts.setup()
     instagram.setup()
     crm.setup()
+    adpost.setup()
     oldchats.setup()
     await posts.after_restart(app.bot)
     if launch:
@@ -1084,7 +1089,7 @@ async def post_init(app: Application):
 HANDLERS = {"start": start, "menu": menu_cmd, "zvyazok": contact_cmd,
             "admin": commands.admin_cmd, "stats": commands.stats_cmd, "post": post_cmd, "plan": posts.plan_cmd, "instagram": instagram.cmd,
             "pryvitannia": morning_cmd, "rozsylka": broadcast_cmd, "grupy": posts.groups_cmd, "zvit": report_cmd, "asystent": assistant.cmd, "direct": direct.cmd, "komentari": comments.cmd,
-            "reklama_test": reklama.test_cmd, "reklama_idei": reklama.ideas_cmd, "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
+            "reklama_test": reklama.test_cmd, "reklama_idei": reklama.ideas_cmd, "reklama_post": adpost.cmd, "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
 
 
 def main():
@@ -1101,6 +1106,7 @@ def main():
     posts.add_handlers(app)
     instagram.add_handlers(app)
     direct.add_handlers(app)
+    adpost.add_handlers(app)
     oldchats.add_handlers(app)
     comments.add_handlers(app)
     group.add_handlers(app)
