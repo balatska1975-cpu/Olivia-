@@ -36,6 +36,7 @@ import instagram
 import morning
 import oldchats
 import posts
+import reklama
 import texts as T
 
 # Додаток продажів: якщо в папці є launch.py, агент уміє запуски й оплату. Помилки в ньому не ховаємо.
@@ -1083,7 +1084,7 @@ async def post_init(app: Application):
 HANDLERS = {"start": start, "menu": menu_cmd, "zvyazok": contact_cmd,
             "admin": commands.admin_cmd, "stats": commands.stats_cmd, "post": post_cmd, "plan": posts.plan_cmd, "instagram": instagram.cmd,
             "pryvitannia": morning_cmd, "rozsylka": broadcast_cmd, "grupy": posts.groups_cmd, "zvit": report_cmd, "asystent": assistant.cmd, "direct": direct.cmd, "komentari": comments.cmd,
-            "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
+            "reklama_test": reklama.test_cmd, "kopiia": backup.copy_cmd, "vidnovyty": backup.restore_cmd, "myid": myid}
 
 
 def main():
