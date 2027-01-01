@@ -38,6 +38,7 @@ WHO = {"d_user": "user", "d_agent": "agent", "d_owner": "owner"}
 PHOTO = re.compile(r"(?<!\w)(?:фото\w*|фотк\w*|світлин\w*)(?!\w)", re.I)
 LAUGH, SAD = re.compile("[😂🤣😮😯😲😆😄😁😹]"), re.compile("[😢😭😡🤬👎🤮😠💔]")
 PAST = 14 * DAY       # стільки попередньої розмови бачить Claude
+PAIR = 45             # надіслала відео чи фото без слів: стільки секунд чекаємо на її питання, щоб прочитати разом
 READ = 30             # скільки останніх повідомлень розмови читаємо
 _tries, _wait, _locks = {}, [0.0], {}
 
@@ -377,7 +378,8 @@ async def safe(bot, c):
     if mark and db.kv(f"dm_upd:{conv}") == mark:  # Zernio повторює останню хвилину
         return True
     try:
-        await handle(bot, c)
+        if not await handle(bot, c):
+            return False
     except DMError as e:
         if e.hard or time.time() < _wait[0]:
             raise
@@ -436,8 +438,8 @@ def ad_models(conv=""):
 
 
 def ad_rules(came, conv=""):
-    """Правила на час реклами. Реклами немає (список порожній): нічого не додаємо."""
-    keys = ad_models(conv if came else "")
+    """Правила про рекламу: лише для тих, хто прийшов саме з неї. Решті моделей не підставляємо: нехай скажуть самі."""
+    keys = ad_models(conv) if came else []
     names = [f"{T.PRODUCTS[k][0]} ({k})" for k in keys if k in T.PRODUCTS]
     return "\n\n" + T.BRAIN_AD.format(colors=T.BRAIN_AD_TRIO if set(keys) == set(T.AD_TRIO) else T.BRAIN_AD_COLORS, models="; ".join(names), came=T.BRAIN_AD_CAME if came else "") if names else ""
 
@@ -486,8 +488,65 @@ def file_of(m):
     return T.DM_FILES.get(kinds[0].lower(), T.DM_FILE) if kinds else ""
 
 
+def visual(m):
+    """Надіслала відео, фото чи допис: те, на чому може бути піжама."""
+    kind = str(((m.get("attachments") or [{}])[0] or {}).get("type") or "").lower()
+    return file_of(m) in (T.DM_FILES["video"], T.DM_FILES["photo"], T.DM_FILE) and kind != "sticker" and not m.get("storyReply")
+
+
+def bare(m):
+    """Відео, фото чи допис без жодного слова."""
+    return visual(m) and not (m.get("message") or "").strip() and not m.get("isStoryMention")
+
+
+async def captions(msgs):
+    """Підписи дописів, які надіслала людина: {номер повідомлення: підпис}. Саме відео чи фото агент не бачить.
+    Підпис приходить разом із дописом (title), а якщо ні, шукаємо допис серед своїх за номером (mediaId)."""
+    out = {}
+    for m in msgs:
+        if not visual(m):
+            continue
+        a = m["attachments"][0] or {}
+        load_ = a.get("payload") if isinstance(a.get("payload"), dict) else {}
+        text = str(a.get("title") or load_.get("title") or "").strip()
+        media = str(a.get("mediaId") or load_.get("reel_video_id") or load_.get("ig_post_media_id") or "")
+        if not text and media.isdigit():
+            known = db.kv(f"dm_cap:{media}")
+            if known is None:
+                try:
+                    d = await call("GET", "/metrics/posts", params={"platformPostId": media, "include": "post", "metrics": "views"})
+                    known = next((str((x.get("post") or {}).get("content") or "") for x in d.get("data") or [] if str(x.get("platformPostId")) == media), "")
+                    if known:
+                        db.kv(f"dm_cap:{media}", known[:2000])
+                except DMError as e:  # не дізнались: спитаємо в людини
+                    log.warning("caption: %s", e)
+            text = (known or "").strip()
+        # Що саме передає Instagram (без слів людини): видно через конектор, щоб перевірити наживо
+        db.kv("dm_att", json.dumps({"type": a.get("type"), "was": a.get("originalType"), "fields": sorted(a), "title": bool(a.get("title")), "media": bool(media), "found": bool(text)}))
+        if text:
+            out[m["id"]] = text
+    return out
+
+
+def no_digits(text):
+    """Підпис для Claude: ціна й розміри в старому дописі могли змінитись, тому цифр звідти не даємо."""
+    return re.sub(r"\s+", " ", re.sub(r"\d+", "", LINKS.sub("", text.replace("#", " ")))).strip()[:700]
+
+
+LINKS = re.compile(r"https?://\S+|@\w+")
+
+
+def told(m, caps):
+    """Повідомлення для Claude: те саме, що line, і підпис допису або чесне «не видно»."""
+    x = line(m)
+    if not visual(m):
+        return x
+    cap = no_digits(caps.get(m["id"], ""))
+    return x.replace(f"({file_of(m)})", f"({file_of(m)}; " + (T.DM_CAP.format(text=cap) if cap else T.DM_NO_CAP) + ")", 1)
+
+
 def line(m):
-    """Повідомлення словами: для власниці, копії й Claude."""
+    """Повідомлення словами: для власниці й копії."""
     note = T.DM_MENTION if m.get("isStoryMention") else T.DM_STORY if m.get("storyReply") else file_of(m)
     return " ".join(x for x in (f"({note})" if note else "", (m.get("message") or "").strip()) if x)
 
@@ -498,7 +557,7 @@ def emoji_only(new):
     return all(m.get("storyReply") and not file_of(m) for m in new) and bool(text) and not re.search(r"\w", text)
 
 
-def past(msgs, who, now):
+def past(msgs, who, now, caps):
     """Попередня розмова для Claude. Давніші за добу дані для відправки не показуємо."""
     out = []
     for m, w in zip(msgs, who):
@@ -506,22 +565,27 @@ def past(msgs, who, now):
         if x and now - at(m) < PAST:
             if w == "user" and now - at(m) > DAY and SHIP.search(x):
                 x = T.OC_HIDDEN
+            elif w == "user" and now - at(m) < DAY:
+                x = told(m, caps)
             out.append(({"via": "owner", "share": "owner", "auto": "agent"}.get(w, w), x))
     return out[-16:]
 
 
 async def handle(bot, c):
     async with _locks.setdefault(c["id"], asyncio.Lock()):
-        await _handle(bot, c)
+        return await _handle(bot, c, wait=True)
 
 
-async def _handle(bot, c):
+async def _handle(bot, c, wait=False):
+    """False: людина щойно надіслала відео без слів, зачекаймо на її питання. Нічого ще не записано, наступна перевірка почне спочатку."""
     conv = c["id"]
     uid, start, seen = uid_of(conv), num("dm_from"), set(load(f"dm_seen:{conv}"))
     msgs = await read(conv)
     who = roles(conv, msgs)
     fresh = [(m, w) for m, w in zip(msgs, who) if at(m) >= start and m["id"] not in seen]
     new = [m for m, w in fresh if w == "user"]
+    if wait and new and bare(new[-1]) and time.time() - at(new[-1]) < PAIR:
+        return False
     if new:
         db.kv(f"dm_in:{conv}", max(num(f"dm_in:{conv}"), at(new[-1])))
     known = bool(db.talk(uid, ("d_agent",), n=1, hours=DAY // 3600 * 7))
@@ -534,6 +598,7 @@ async def _handle(bot, c):
     elif new:
         await shut(bot, c, msgs, who, new)
     remember(f"dm_seen:{conv}", [m["id"] for m, _ in fresh])
+    return True
 
 
 def replies(uid):
@@ -603,24 +668,35 @@ async def talk(bot, c, uid, msgs, who, new):
         await tell(bot, c, words, need=True)  # давнє або згадка в сторіс: людині нічого не пишемо
         db.say_add(uid, "d_user", words[:brain.MAX_TEXT])
         return await copy(bot, c, uid)
+    day = [m for m, w in zip(msgs, who) if w == "user" and now - at(m) < DAY]
+    caps = await captions(day)
+    note = T.DM_CAP_OWNER.format(text=" / ".join(dict.fromkeys(caps[m["id"]][:200] for m in new if m["id"] in caps))) if any(m["id"] in caps for m in new) else ""
     answer, keys, need, ai, d = "", [], True, False, {}
     ask, picked, grid = False, {}, ""
-    files = {file_of(m) for m in new} - {""}
-    known = not files or (files == {T.DM_FILE} and bool(text) and await from_ad(conv))  # поширений рекламний допис із питанням: знаємо, про що він
-    if text and known and len(words) <= brain.MAX_TEXT and not brain.PRIVATE.search(words) and brain.left_today(uid):
+    files = [m for m in new if file_of(m)]
+    blind = [m for m in files if m["id"] not in caps]  # що на них, агент не знає
+    came = await from_ad(conv)
+    if came and any(file_of(m) != T.DM_FILE for m in day if visual(m)):  # надіслала своє відео чи фото: питає про нього, а не про рекламу
+        came = False
+    lost = bool(blind) and not (came and ad_models(conv) and text)  # рекламний допис із питанням: знаємо, про що він
+    known = all(map(visual, files)) and not (form and blind)  # голосові й файли, а також фото після прохання про дані (квитанція): одразу власниці
+    if known and (text or not blind) and len(words) <= brain.MAX_TEXT and not brain.PRIVATE.search(words) and brain.left_today(uid):
         first = msgs.index(new[0])
-        before = past(msgs[:first], who[:first], now)
-        note = json.loads(db.kv(f"dm_note:{str(c.get('participantUsername') or '').lstrip('@').lower()}") or '[0, ""]')
-        if now - note[0] < 7 * DAY:  # розмова почалась із коментаря під постом
-            before = [("user", note[1])] + before
+        before = past(msgs[:first], who[:first], now, caps)
+        km = json.loads(db.kv(f"dm_note:{str(c.get('participantUsername') or '').lstrip('@').lower()}") or '[0, ""]')
+        if now - km[0] < 7 * DAY:  # розмова почалась із коментаря під постом
+            before = [("user", km[1])] + before
         try:
-            answer, keys, need, d = await brain.reply_live(words, before, T.BRAIN_DIRECT + ad_rules(ad_models() and await from_ad(conv), conv))
+            answer, keys, need, d = await brain.reply_live("\n".join(x for x in (told(m, caps) for m in new) if x), before, T.BRAIN_DIRECT + ad_rules(came, conv))
             ai, answer = True, no_ask(answer)
             if brain.quiet(d):
                 db.say_add(uid, "d_skip", "", ai=1)  # особисте чи реклама: мовчимо, текст не зберігаємо
                 return
         except brain.BrainError as e:  # людина збою не бачить: повідомлення йде власниці
             await brain.warn(bot, e)
+    elif known and blind and not text and not any(brain.PRIVATE.search(m.get("message") or "") for m in day) and not any(
+            _same(t).endswith(T.LIVE_WHICH) for _, t in db.talk(uid, ("d_agent",), n=3)):  # лише відео чи фото, підпису немає: не вгадуємо, питаємо; власниця теж отримає повідомлення
+        answer = T.LIVE_WHICH
     if ai and d.get("sizes") and keys:
         grid = grid_of(keys)
         if grid:
@@ -653,10 +729,12 @@ async def talk(bot, c, uid, msgs, who, new):
         if await like(conv, new[-1]["id"]):
             db.say_add(uid, "d_agent", T.DM_LIKED)
         return await copy(bot, c, uid)
+    if ai and lost and not need:  # відповіли, але самого відео не бачили: нехай власниця гляне
+        await tell(bot, c, words, need=True, more=note)
     if need:
         if form and d.get("order"):
             db.kv(f"dm_form:{conv}", json.dumps([int(form[0]), picked or form[1], form[2], True]))
-        await tell(bot, c, words, need=True)
+        await tell(bot, c, words, need=True, more=note)
         if d.get("order"):
             crm.order(f"d:{conv}", str(c.get("participantName") or c.get("participantUsername") or ""), str(c.get("participantUsername") or ""),
                       T.CL_FROM_AD if db.kv(f"dm_ad:{conv}") else T.CL_FROM_DM, picked or (form[1] if form else {}) or chosen({}, keys, answer, text), words)
@@ -745,10 +823,10 @@ def person(c):
     return f"<a href=\"https://www.instagram.com/{esc(nick)}\">{name}</a> (@{esc(nick)})" if nick else f"<b>{name}</b>"
 
 
-async def tell(bot, c, words, need=False, why=None, choose=False):
+async def tell(bot, c, words, need=False, why=None, choose=False, more=""):
     """Питання власниці з кнопкою ➕. need: якщо не дійшло нікому, спробуємо все спочатку. choose: чи пускати агента в розмову."""
     name = str(c.get("participantName") or c.get("participantUsername") or T.DM_NOBODY)
-    text, ok = (T.DM_ASK if choose else T.DM_QUESTION).format(who=person(c), text=esc(words[:3000]) + form_line(c["id"])) + (T.DM_NOT_SENT.format(why=why) if why else ""), False
+    text, ok = (T.DM_ASK if choose else T.DM_QUESTION).format(who=person(c), text=esc(words[:3000]) + esc(more) + form_line(c["id"])) + (T.DM_NOT_SENT.format(why=why) if why else ""), False
     mark = hashlib.sha1((words + str(why or "")).encode()).hexdigest()
     db.kv(f"dm_nick:{c['id']}", str(c.get("participantUsername") or "").lstrip("@"))  # для картки клієнта
     old = json.loads(db.kv(f"dm_told:{c['id']}") or '["", 0]')
