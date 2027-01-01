@@ -37,6 +37,7 @@ DAY = 86400
 WHO = {"d_user": "user", "d_agent": "agent", "d_owner": "owner"}
 PHOTO = re.compile(r"(?<!\w)(?:фото\w*|фотк\w*|світлин\w*)(?!\w)", re.I)
 LAUGH, SAD = re.compile("[😂🤣😮😯😲😆😄😁😹]"), re.compile("[😢😭😡🤬👎🤮😠💔]")
+ANGRY = re.compile("[😡🤬👎🤮😠]")  # на таке ❤ не ставимо
 PAST = 14 * DAY       # стільки попередньої розмови бачить Claude
 PAIR = 45             # надіслала відео чи фото без слів: стільки секунд чекаємо на її питання, щоб прочитати разом
 READ = 30             # скільки останніх повідомлень розмови читаємо
@@ -255,10 +256,15 @@ def shut_nick(nick):
 
 
 async def shut(bot, c, msgs, who, new):
-    """Розмову веде власниця: людині нічого не пишемо, власницю питаємо кнопками. Текст не зберігаємо."""
+    """Розмову веде власниця: людині нічого не пишемо (на смайлик до сторіс лише ❤), власницю питаємо кнопками. Текст не зберігаємо."""
     conv, now, own, via = c["id"], time.time(), own_time(msgs, who), num(f"dm_via:{c['id']}")
     words = "\n".join(x for x in map(line, new) if x)
-    if not words or max(own, via) >= at(new[-1]) or emoji_only(new):
+    if not words or max(own, via) >= at(new[-1]):
+        return
+    if emoji_only(new):  # смайлик до сторіс: лише ❤, без слів. Власниця писала за останні 12 годин або обрала «Відповім сама»: нічого
+        quiet = now - max(own, via, num(f"dm_no:{conv}")) < T.DM_QUIET * 3600
+        if not quiet and now - at(new[-1]) <= LATE and not ANGRY.search("".join(m.get("message") or "" for m in new)):
+            await like(conv, new[-1]["id"])
         return
     if (now - own < T.DM_QUIET * 3600 and own >= via) or now - num(f"dm_no:{conv}") < T.DM_QUIET * 3600:
         return  # саме зараз переписується сама: не відволікаємо
@@ -843,7 +849,7 @@ async def story(bot, c, uid, words, text, mid, key):
     last = json.loads(db.kv(f"dm_st:{conv}") or '[0, ""]')
     db.say_add(uid, "d_user", words)
     if SAD.search(text) or now - last[0] < DAY:
-        if not re.search("[😡🤬👎🤮😠]", text) and await like(conv, mid):
+        if not ANGRY.search(text) and await like(conv, mid):
             db.say_add(uid, "d_agent", T.DM_LIKED)
         return await copy(bot, c, uid)
     evening = not 5 <= datetime.now(config.TZ).hour < 18
