@@ -12,6 +12,7 @@ import httpx
 import config
 import db
 import posts
+import promo
 import texts as T
 
 log = logging.getLogger("agent.brain")
@@ -116,7 +117,7 @@ def _flat(text):
 def knowledge():
     models = "\n\n".join(f"[{key}] {name}\n{_flat(text)}" for key, (name, text) in T.PRODUCTS.items())
     sold = [name for name in T.SOLD.values()] + [f"{T.PRODUCTS[k][0]}: розмір {x}" for k, x in T.SOLD_SIZES.items() if k in T.PRODUCTS]
-    return T.BRAIN_KNOWS.format(sold="\n".join(sold) or "нічого", about=_flat(T.ABOUT), models=models, contacts=_flat(T.CONTACTS),
+    return T.BRAIN_KNOWS.format(sold="\n".join(sold) or "нічого", about=_flat(promo.about()), models=models, contacts=_flat(T.CONTACTS),
                                 gift=T.BRAIN_GIFT if T.GIFT_FILE else T.BRAIN_NO_GIFT)
 
 
@@ -150,7 +151,7 @@ async def _people(rules, data, before, extra):
     """Спільне для особистих і групи. Повертає (відповідь або "" якщо їй не можна вірити, [ключі моделей], чи кликати власницю, усі поля)."""
     know = knowledge()
     data = {"розмова раніше": [{"хто": T.BRAIN_WHO[r], "текст": PRIVATE.sub("(номер приховано)", t)} for r, t in before], **data}
-    d = await _ask(config.CLAUDE_PEOPLE, rules + "\n\n" + know + reel(), data,
+    d = await _ask(config.CLAUDE_PEOPLE, promo.rules(rules) + "\n\n" + know + reel(), data,
                    _obj(reply={"type": "string"}, models={"type": "array", "items": {"type": "string", "enum": list(T.PRODUCTS)}},
                         to_owner={"type": "boolean"}, **{k: {"type": "boolean"} for k in extra}), 3000, "low", 25)
     answer = posts.no_dash(str(d.get("reply") or "")).strip()[:3500]

@@ -42,6 +42,7 @@ import morning
 import oldchats
 import planer
 import posts
+import promo
 import reklama
 import texts as T
 
@@ -399,13 +400,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state(u.id, "")
     db.log_ev(u.id, "start", src)
     if is_new:
-        await send(context.bot, chat_id, T.WELCOME.format(name=esc(u.first_name), owner=T.OWNER_ROD),
+        await send(context.bot, chat_id, promo.line(T.WELCOME.format(name=esc(u.first_name), owner=T.OWNER_ROD)),
                    kb_bottom(u.id), T.PHOTOS.get("welcome"))
         total, _, _ = db.stats()
         if not config.is_admin(u.id):
             await notify_admins(context.bot, T.ADMIN_NEW_USER.format(who=who(u), src=esc(src_name(src)), total=total))
     else:
-        await update.message.reply_text(T.WELCOME_BACK.format(name=esc(u.first_name)), parse_mode=HTML,
+        await update.message.reply_text(promo.line(T.WELCOME_BACK.format(name=esc(u.first_name))), parse_mode=HTML,
                                         reply_markup=kb_bottom(u.id))
     if not await gate_ok(context.bot, chat_id, u.id, src, is_new):
         return
@@ -482,7 +483,7 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def show_about(chat_id, context, uid=0):
     db.log_ev(uid, "about")
-    await send(context.bot, chat_id, T.ABOUT, kb_nav(), T.PHOTOS.get("about"))
+    await send(context.bot, chat_id, promo.about(), kb_nav(), T.PHOTOS.get("about"))
 
 
 def pajama_keys():
@@ -497,7 +498,7 @@ def card(key):
     line = [price.group(1)] if price else []
     if sizes:
         line.append(("розміри " if "," in sizes.group(1) else "розмір ") + sizes.group(1).strip())
-    return f"<b>{name}</b>\n" + " · ".join(line)
+    return promo.line(f"<b>{name}</b>\n" + " · ".join(line))
 
 
 async def show_products(chat_id, context, uid=0):
@@ -591,7 +592,7 @@ async def show_share(chat_id, context, uid):
 
 
 async def show_product(chat_id, context, key, edit_msg=None):
-    name, text = T.PRODUCTS[key]
+    text = promo.line(T.PRODUCTS[key][1])
     markup = kb([[(T.BTN_WRITE_ME, f"write:{key}")], ([] if thermo_keys() == [key] else [(T.BTN_BACK, "thermo" if key in T.THERMO else f"car:{key}")]) + [(T.BTN_HOME, "home")]])
     media = T.PRODUCT_PHOTOS.get(key)
     if isinstance(media, (list, tuple)):  # кілька фото: альбом, а під ним опис із кнопками
