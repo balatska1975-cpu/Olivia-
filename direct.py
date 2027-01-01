@@ -457,11 +457,44 @@ def form_of(conv):
 SIZE = re.compile(r"(?<!\w)(2XL|3XL|XXL|XL|[SML])(?!\w)")
 
 
+def letters(text):
+    return SIZE.findall(text.upper().translate(str.maketrans("МХЛС", "MXLS")))
+
+
+def sizes_of(key):
+    """Розміри моделі в наявності, як написано в описі: ["M", "L"] або ["M/L"]. Через риску це один розмір на обидва."""
+    m = re.search(r"<b>(?:У наявності|Розміри):</b>([^\n<]*)", T.PRODUCTS[key][1])
+    return [x.strip() for x in m[1].split(",") if x.strip()] if m else []
+
+
+def one_size(keys):
+    """«M/L», якщо мова про одну модель і в неї єдиний розмір через риску: вибирати між M і L нема чого."""
+    got = sizes_of(keys[0]) if len(keys) == 1 and keys[0] in T.PRODUCTS else []
+    return got[0] if len(got) == 1 and "/" in got[0] else ""
+
+
+PICK = re.compile(r"як(?:ий|ого|ому) (?:саме )?розмір|підберу вам розмір|(?<!\w)[SMLСМЛ]\s*(?:,|чи|або)\s*[SMLСМЛ](?!\w)[^.!?]*\?", re.I)
+AGREE = re.compile(r"(?<!\w)(?:так|беру|підходить|підійде|підошл\w*|оформл\w+|замов\w+|давайте)(?!\w)", re.I)
+
+
+def no_pick(answer):
+    """Без речень, які просять обрати чи підібрати розмір: коли розмір єдиний."""
+    return re.sub(r"[^.!?\n]+[.!?❤✨🫶]*", lambda m: "" if PICK.search(m[0]) else m[0], answer).strip()
+
+
 def chosen(old, keys, *texts):
     """Додає обрані моделі з розміром. Розмір беремо з відповіді агента, а якщо там немає, зі слів людини."""
-    found = [SIZE.findall(t.upper().translate(str.maketrans("МХЛС", "MXLS"))) for t in texts]
+    found = [letters(t) for t in texts]
     size = next((x[0] for x in found if len(set(x)) == 1), "")
-    return {**old, **{k: size or old.get(k, "") for k in keys}}
+
+    def fit(k):
+        both = [x for x in sizes_of(k) if "/" in x]
+        if len(both) == 1 and len(sizes_of(k)) == 1:
+            return both[0]
+        named = [x for x in both for t in texts if x in t.upper().translate(str.maketrans("МХЛС", "MXLS"))]
+        mine = named or [x for x in both if size in x.split("/")]
+        return (mine[0] if len(set(mine)) == 1 else "") if both else size
+    return {**old, **{k: fit(k) or old.get(k, "") for k in keys}}
 
 
 def form_line(conv):
@@ -697,12 +730,28 @@ async def talk(bot, c, uid, msgs, who, new):
     elif known and blind and not text and not any(brain.PRIVATE.search(m.get("message") or "") for m in day) and not any(
             _same(t).endswith(T.LIVE_WHICH) for _, t in db.talk(uid, ("d_agent",), n=3)):  # лише відео чи фото, підпису немає: не вгадуємо, питаємо; власниця теж отримає повідомлення
         answer = T.LIVE_WHICH
+    about = keys or (list(form[1]) if form else [])
+    one = one_size(about) if ai and not d.get("pause") else ""
+    if one and set(letters(text)) - set(one.split("/")):  # назвала інший розмір, наприклад XL: про це відповідає Claude
+        one = ""
+    if one:
+        rest = no_pick(answer)
+        if rest != answer and not d.get("form"):  # Claude таки попросив обрати між M і L
+            if AGREE.search(text) and not re.search(r"(?<!\w)не(?!\w)", text, re.I) and ("?" not in text or "замов" in text.lower()):
+                d, rest = {**d, "form": True, "order": False}, ""
+            else:
+                rest = (rest + "\n\n" if rest else "") + T.LIVE_ONE.format(size=one)
+        answer = rest
+        if d.get("form") and not d.get("sizes"):
+            keys = about
+            ok = (T.LIVE_ONE_WAIT if form else T.LIVE_ONE_OK).format(size=one)
+            answer = ok + "\n\n" + answer if answer and "?" in text else ok
     if ai and d.get("sizes") and keys:
         grid = grid_of(keys)
         if grid:
             answer = "" if re.search(r"\d\s*см|вище", answer) else answer  # сітку дає програма, свою Claude не пише
             half = T.LIVE_SIZES_HALF if "груди" in grid else ""  # у trio_lucky заміри повними обхватами
-            answer = "\n\n".join(x for x in (answer, grid, " ".join(x for x in (half, "" if d.get("form") else T.LIVE_SIZES_ASK) if x)) if x)
+            answer = "\n\n".join(x for x in (answer, grid, " ".join(x for x in (half, "" if d.get("form") else T.LIVE_SIZES_ONE.format(size=one) if one else T.LIVE_SIZES_ASK) if x)) if x)
             need = bool(d.get("to_owner") or d.get("order"))
         else:  # замірів цієї моделі в агента немає
             answer, need = "", True
