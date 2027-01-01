@@ -635,15 +635,18 @@ async def _handle(bot, c, wait=False):
 
 
 def replies(uid):
-    """Скільки повідомлень агент написав людині за добу. Сердечка й фото не рахуємо."""
+    """Скільки повідомлень агент написав людині за добу. Сердечка, фото, розмірну сітку й подяку за замовлення не рахуємо."""
     with db.conn() as c:
-        return c.execute("SELECT COUNT(*) FROM dialog WHERE user_id=? AND role='d_agent' AND at>? AND text<>? AND text NOT LIKE ?",
-                         (uid, int(time.time()) - DAY, T.DM_LIKED, T.DM_PHOTO.split("{")[0] + "%")).fetchone()[0]
+        return c.execute("SELECT COUNT(*) FROM dialog WHERE user_id=? AND role='d_agent' AND at>? AND text<>? AND text NOT LIKE ? AND text NOT LIKE ? AND text NOT LIKE ?",
+                         (uid, int(time.time()) - DAY, T.DM_LIKED, T.DM_PHOTO.split("{")[0] + "%", "%" + T.LIVE_SIZES.split("{")[0] + "%", "%" + T.LIVE_THANKS)).fetchone()[0]
 
 
 def night():
     h = datetime.now(config.TZ).hour
     return h >= T.DM_NIGHT[0] or h < T.DM_NIGHT[1]
+
+
+GRID = re.compile(r"(?<!\w)(?:сітк\w*|замір\w*|таблиц\w+ розмір\w*)", re.I)
 
 
 ASK_DATA = re.compile(r"дан(?:і|их) для відправ|прізвищ|номер\w* (?:відділен|поштомат)", re.I)
@@ -661,7 +664,7 @@ def finish(answer, d, conv, now):
     """Далі пише власниця. Повертає (що сказати людині, чи замовкнути до її слів)."""
     if d.get("order") or d.get("pause"):
         last = T.LIVE_NIGHT if night() else T.LIVE_THANKS
-        return (answer + "\n\n" if answer and not d.get("pause") else "") + last, True
+        return (answer + "\n\n" if answer and not d.get("pause") else "") + last, bool(d.get("pause")) or night()  # після замовлення людина може ще щось спитати: відповідаємо далі
     if answer.rstrip(" ❤✨🫶").endswith("?"):  # агент сам щось спитав: розмова триває
         return answer, False
     if night():  # «напишу зранку» і далі говорити не можна
@@ -684,7 +687,7 @@ async def talk(bot, c, uid, msgs, who, new):
         return
     key = "dm-" + hashlib.sha1(new[-1]["id"].encode()).hexdigest()
     form = form_of(conv)
-    if num(f"dm_end:{conv}") > max(own, via, num(f"dm_ok:{conv}")) or replies(uid) >= T.DM_LIMIT:  # агент своє сказав: далі лише власниця
+    if num(f"dm_end:{conv}") > max(own, via, num(f"dm_ok:{conv}")):  # агент своє сказав: далі лише власниця
         if re.search(r"\w", words) and not POLITE.fullmatch(words):  # «добре», «дякую»: видно в копії розмови, окремо не турбуємо
             await tell(bot, c, words, need=True)
             if form and not form[3] and (brain.PRIVATE.search(words) or SHIP.search(words)):  # дані для відправки прийшли вже після паузи
@@ -700,6 +703,12 @@ async def talk(bot, c, uid, msgs, who, new):
     if now - at(new[-1]) > LATE or all(m.get("isStoryMention") for m in new):
         await tell(bot, c, words, need=True)  # давнє або згадка в сторіс: людині нічого не пишемо
         db.say_add(uid, "d_user", words[:brain.MAX_TEXT])
+        return await copy(bot, c, uid)
+    full, after = replies(uid) >= T.DM_LIMIT, bool(form and form[3])  # денний ліміт вичерпано; замовлення з даними вже є
+    if after and POLITE.fullmatch(words):  # «добре», «дякую» після замовлення: лише ❤
+        db.say_add(uid, "d_user", words[:brain.MAX_TEXT])
+        if await like(conv, new[-1]["id"]):
+            db.say_add(uid, "d_agent", T.DM_LIKED)
         return await copy(bot, c, uid)
     day = [m for m, w in zip(msgs, who) if w == "user" and now - at(m) < DAY]
     caps = await captions(day)
@@ -720,7 +729,8 @@ async def talk(bot, c, uid, msgs, who, new):
         if now - km[0] < 7 * DAY:  # розмова почалась із коментаря під постом
             before = [("user", km[1])] + before
         try:
-            answer, keys, need, d = await brain.reply_live("\n".join(x for x in (told(m, caps) for m in new) if x), before, T.BRAIN_DIRECT + ad_rules(came, conv))
+            answer, keys, need, d = await brain.reply_live("\n".join(x for x in (told(m, caps) for m in new) if x), before, T.BRAIN_DIRECT + ad_rules(came, conv) + (
+                "\n\n" + T.BRAIN_AFTER.format(what="; ".join(T.PRODUCTS[k][0] + (f", розмір {x}" if x else "") for k, x in form[1].items() if k in T.PRODUCTS) or "?") if after else ""))
             ai, answer = True, no_ask(answer)
             if brain.quiet(d):
                 db.say_add(uid, "d_skip", "", ai=1)  # особисте чи реклама: мовчимо, текст не зберігаємо
@@ -746,17 +756,21 @@ async def talk(bot, c, uid, msgs, who, new):
             keys = about
             ok = (T.LIVE_ONE_WAIT if form else T.LIVE_ONE_OK).format(size=one)
             answer = ok + "\n\n" + answer if answer and "?" in text else ok
+    if ai and d.get("sizes") and len(about) == 1:
+        keys = about
     if ai and d.get("sizes") and keys:
         grid = grid_of(keys)
         if grid:
             answer = "" if re.search(r"\d\s*см|вище", answer) else answer  # сітку дає програма, свою Claude не пише
             half = T.LIVE_SIZES_HALF if "груди" in grid else ""  # у trio_lucky заміри повними обхватами
-            answer = "\n\n".join(x for x in (answer, grid, " ".join(x for x in (half, "" if d.get("form") else T.LIVE_SIZES_ONE.format(size=one) if one else T.LIVE_SIZES_ASK) if x)) if x)
+            answer = "\n\n".join(x for x in (answer, grid, " ".join(x for x in (half, "" if d.get("form") else T.LIVE_SIZES_AFTER if after else T.LIVE_SIZES_ONE.format(size=one) if one else T.LIVE_SIZES_ASK) if x)) if x)
             need = bool(d.get("to_owner") or d.get("order"))
         else:  # замірів цієї моделі в агента немає
             answer, need = "", True
     if not ai and form and brain.PRIVATE.search(words):  # просили дані для відправки, і людина їх надіслала
         d = {"order": True}
+        if GRID.search(text):  # заразом просить розмірну сітку
+            answer = grid = grid_of(list(form[1]))
     elif ai and not d.get("pause") and (d.get("form") or (d.get("order") and not form and keys and not SHIP.search(words))):
         picked = chosen(form[1] if form else {}, keys, answer, text)
         if form and form[3]:  # дані вже є: це ще одна річ до замовлення
@@ -768,6 +782,16 @@ async def talk(bot, c, uid, msgs, who, new):
             if asks:  # заразом спитала те, чого агент не знає
                 await tell(bot, c, words, need=True)
                 answer += "\n\n" + T.LIVE_FORM_ASK
+    more = after and bool(d.get("order")) and (not picked or picked == form[1])  # дані вже були: це їх доповнення, а не нове замовлення
+    if more and "?" in text and not answer:
+        more, d = False, {**d, "order": False}
+    if full and not grid and not (d.get("order") and not more):  # ліміт: далі лише сітка й подяка за замовлення
+        if (answer or need) and not brain.liked(d):
+            answer, need, ask, keys = "", True, False, []
+            if d.get("pause"):
+                db.kv(f"dm_end:{conv}", int(time.time()))
+    elif full:
+        answer, ask, d = grid, False, {**d, "photo": False}
     last = await read(conv, 10)
     if max(own_time(last, roles(conv, last)), num(f"dm_via:{conv}")) >= at(new[-1]) or num(f"dm_no:{conv}") >= int(now):  # поки Claude думав, власниця відповіла сама
         return
@@ -784,15 +808,17 @@ async def talk(bot, c, uid, msgs, who, new):
         if form and d.get("order"):
             db.kv(f"dm_form:{conv}", json.dumps([int(form[0]), picked or form[1], form[2], True]))
         await tell(bot, c, words, need=True, more=note)
-        if d.get("order"):
+        if d.get("order") and not more:
             crm.order(f"d:{conv}", str(c.get("participantName") or c.get("participantUsername") or ""), str(c.get("participantUsername") or ""),
                       T.CL_FROM_AD if db.kv(f"dm_ad:{conv}") else T.CL_FROM_DM, picked or (form[1] if form else {}) or chosen({}, keys, answer, text), words)
-        answer, over = finish(answer, d, conv, now)
+        answer, over = (answer, False) if more or (full and not d.get("order")) else finish(answer, d, conv, now)
         if over:
             db.kv(f"dm_end:{conv}", int(time.time()))
     db.say_add(uid, "d_user", words[:brain.MAX_TEXT], ai=int(ai))
     if ai:
         db.log_ev(uid, "ai_q", "dm")
+    if more and not answer and await like(conv, new[-1]["id"]):  # «дякую» вже казали
+        db.say_add(uid, "d_agent", T.DM_LIKED)
     if answer:
         if brain.HELLO.match(text) or not any(w in ("agent", "owner", "via") and now - at(m) < DAY for m, w in zip(msgs, who)):
             answer = brain.hello(answer)
