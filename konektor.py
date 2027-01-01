@@ -137,7 +137,8 @@ ABOUT = {"users": "люди в агенті Telegram; joined, last_seen: час"
          "events": "що люди робили: ev, extra (модель чи мітка), at", "clients": "картки клієнтів: items, city, status, note, hist (попередні замовлення), ordered",
          "dialog": "розмови за 30 днів; role: *user людина, *agent агент, *owner Ольга, task і result завдання Ольги; k_ коментарі, d_ Direct, b_ особисті, g_ група",
          "chats": "підключені групи й канали", "posts": "пости в канал", "igposts": "пости в Instagram", "ads": "реклами, які запускав агент",
-         "oldchats": "старі розмови Direct, розкладені на картки"}
+         "oldchats": "старі розмови Direct, розкладені на картки",
+         "plan": "планер Ольги: kind (task справа, money гроші в копійках, goal ціль, focus, budget, step, count), day, data (JSON); gone=1 прибрано"}
 
 
 def list_tables():
