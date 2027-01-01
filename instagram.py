@@ -40,7 +40,7 @@ GIVE_UP = 3 * 3600               # скільки чекаємо результ�
 esc, say, kb, state = posts.esc, posts.say, posts.kb, posts.state
 FILES = {}  # початок адреси → функція(назва файлу), яка дає шлях або None
 HOOKS = {}  # адреса → функція(заголовки, тіло), True якщо прийнято
-PAGES = {}  # початок адреси → функція(метод, решта адреси, тіло): (код, JSON) або None, якщо адреса чужа (konektor.py)
+PAGES = {}  # початок адреси → функція(метод, решта адреси, тіло): (код, JSON[, інший тип]) або None, якщо адреса чужа (konektor.py, planer.py)
 _albums, _busy, _active, _skip = {}, {}, set(), set()
 
 # «В інстаграм: …», «Опублікуй в інсту …»: слова для агента, в опис поста не йдуть
@@ -169,7 +169,7 @@ class _Files(BaseHTTPRequestHandler):
         """Адреси з PAGES. True, якщо вже відповіли."""
         got = next((f(self.command, path[len(p):], body) for p, f in PAGES.items() if path.startswith(p)), None)
         if got:
-            self._out(got[0], got[1], "application/json", {"Cache-Control": "no-store", **({"Allow": "POST"} if got[0] == 405 else {})})
+            self._out(got[0], got[1], got[2] if len(got) > 2 else "application/json", {"Cache-Control": "no-store", **({"Allow": "POST"} if got[0] == 405 else {})})
         return bool(got)
 
     def do_POST(self):

@@ -18,6 +18,7 @@ import crm
 import db
 import instagram
 import oldchats
+import planer
 import posts
 import texts as T
 
@@ -27,7 +28,7 @@ NEED = {"users": {"user_id", "name", "username", "src", "joined", "last_seen", "
         "kv": {"key", "value"}, "events": {"user_id", "ev", "extra", "at"}}
 # Що після відновлення беремо з ПОТОЧНОЇ бази: щоб нічого не вийшло вдруге і розмови не обірвались
 KEEP = ("report_day", "report_try:", "copy_", "m_sent", "m_shown", "m_plan", "m_next", "m_skip", "remind_day", "gate_warn",
-        "version", "admin_list:", "q:", "ai_warn:", "as_", "dm_", "km_", "adp", "mcp_")
+        "version", "admin_list:", "q:", "ai_warn:", "as_", "dm_", "km_", "adp", "mcp_", "pl_")
 FRESH = ("st:", "pv:", "bc_src:", "ans_album:", "album:", "pub_", "net_", "ig_", "restore:", "thanks:", "gthanks:", "crm_")  # старе з копії відкидаємо
 
 
@@ -197,6 +198,7 @@ def merge(path):
     crm.setup(path)
     oldchats.setup(path)
     adpost.setup(path)
+    planer.setup(path)
     now = int(time.time())
     with closing(sqlite3.connect(config.DB_PATH)) as live, db.conn(path) as c:
         live.row_factory = sqlite3.Row
@@ -218,6 +220,7 @@ def merge(path):
         for r in live.execute("SELECT * FROM ads").fetchall():
             c.execute(f"INSERT INTO ads ({', '.join(r.keys())}) VALUES ({','.join('?' * len(r))})", tuple(r))
         crm.merge(live, c)
+        planer.merge(live, c)
         c.execute("DELETE FROM oldchats")  # збір старих розмов: поточний
         for r in live.execute("SELECT * FROM oldchats").fetchall():
             c.execute("INSERT INTO oldchats (conv, name, nick, at, kind) VALUES (?,?,?,?,?)", tuple(r))
